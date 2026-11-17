@@ -8,6 +8,8 @@ from django.contrib.auth.hashers import make_password
 from django.shortcuts import get_object_or_404
 from django.http import JsonResponse
 from rest_framework.decorators import api_view, permission_classes, authentication_classes, parser_classes
+
+from loans.models import LoanConfig
 from .serializers import EdirUserDetailSerializer, ExpenseChangeRequestSerializer, FeeChangeRequestSerializer, FamilyWithUserSerializer, EdirSerializer, IncomeDetailSerializer, PaymentChangeRequestSerializer, PaymentHistorySerializer, PaymentSerializer, PenaltyConfigurationChangeRequestSerializer, TransactionSerializer, EdirSerializer, FeeSerializer, ChangePasswordSerializer, BankChangeRequestSerializer, EdirUserChangeRequestSerializer, UndepositedTransactionSerializer
 from .serializers import BankWithEdirSerializer, EdirDetailSerializer, EdirSerializer, HelpSerializer, EventSerializer, FeeDetailSerializer, FeeAssignmentSerializer, EdirChangeRequestSerializer, ExpenseChangeRequestSerializer, ExpenseDetailSerializer, FamilyChangeRequestSerializer, SimpleDepositSerializer, EdirDetailOnDashboardSerializer, SimpleEdirUserSerializer, NotificationSerializer, EdirJoinRequestSerializer, PenaltyConfigurationSerializer
 from rest_framework.permissions import IsAuthenticated, AllowAny
@@ -1563,7 +1565,18 @@ def add_edir(request):
                 maximum_penalty=None,
                 percentage_base="FEE",
             )
-            
+            LoanConfig.objects.create(
+                edir=edir,
+                enabled=False,                       # Disabled by default until committee sets policy
+                interest_type='FLAT',               # Flat fee by default
+                interest_value=Decimal("0.00"),     # 0 fee by default
+                min_amount=Decimal("1000.00"),      # 1,000 ETB minimum
+                max_amount=Decimal("50000.00"),     # 50,000 ETB maximum
+                min_guarantors=2,                   # At least 2 guarantors
+                max_active_guarantees_per_member=2, # Member can guarantee up to 2 active loans
+                max_duration_months=6,              # 6 months tenure
+                requires_all_committee_approval=True # Requires unanimous sign-off
+            )
             has_no_edir = EdirUser.objects.filter(user=request.user, edir__isnull=True).exists()
             if has_no_edir:
                 edir_user = EdirUser.objects.filter(user=request.user, edir__isnull=True).first()     

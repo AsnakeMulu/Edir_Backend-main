@@ -42,6 +42,7 @@ INSTALLED_APPS = [
     'rest_framework.authtoken',
     'djoser',
     'api',
+    'loans',
     'rest_framework_simplejwt.token_blacklist',
 ]
 
