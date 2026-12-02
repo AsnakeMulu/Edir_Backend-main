@@ -1,7 +1,8 @@
 from decimal import Decimal
 from django.db import models
-from api.models import Edir, EdirUser
+from api.models import Edir, EdirUser, Fee
 
+from django.utils import timezone
 
 class LoanConfig(models.Model):
     INTEREST_TYPE_CHOICES = [
@@ -36,6 +37,7 @@ class Loan(models.Model):
         ('PENDING_GUARANTORS', 'Pending Guarantors'),
         ('GUARANTOR_REJECTED', 'Guarantor Rejected'),
         ('PENDING_COMMITTEE', 'Pending Committee Consensus'),
+        ('PENDING_DISBURSEMENT', 'Pending Disbursement'), 
         ('APPROVED', 'Approved'),
         ('ACTIVE', 'Active'),
         ('COMPLETED', 'Completed'),
@@ -51,12 +53,71 @@ class Loan(models.Model):
     paid_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     duration_months = models.PositiveIntegerField(default=6)
     status = models.CharField(max_length=30, choices=STATUS_CHOICES, default='PENDING_GUARANTORS')
+    fee = models.ForeignKey(Fee, on_delete=models.SET_NULL, null=True, blank=True, related_name='loan_disbursements')
+    
+    # Repayment & Accrual Tracking
+    paid_principal = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
+    paid_interest = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
+    
+    # Process Completion / Disbursement date
+    disbursed_at = models.DateTimeField(null=True, blank=True)
+    # Tracks the date of the last interest settlement
+    last_interest_date = models.DateTimeField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         ordering = ['-created_at']
+    def get_live_financials(self, as_of=None):
+        if as_of is None:
+            as_of = timezone.now()
 
+        rem_principal = max(Decimal('0.00'), self.principal_amount - self.paid_principal)
+
+        # Interest only accrues AFTER actual disbursement
+        if not self.disbursed_at or self.status in [
+            'PENDING_GUARANTORS', 'GUARANTOR_REJECTED', 'PENDING_COMMITTEE', 
+            'PENDING_DISBURSEMENT', 'CANCELLED', 'REJECTED'
+        ]:
+            return {
+                'initial_principal': self.principal_amount,
+                'remaining_principal': rem_principal,
+                'days_elapsed': 0,
+                'accrued_interest_to_date': Decimal('0.00'),
+                'total_due_today': rem_principal,
+                'total_repaid': Decimal('0.00'),
+                'total_principal_paid': Decimal('0.00'),
+                'total_interest_paid': Decimal('0.00'),
+                'annual_rate': Decimal('0.00'),
+            }
+
+        start_date = self.last_interest_date or self.disbursed_at
+        days_elapsed = max(0, (as_of.date() - start_date.date()).days)
+
+        config = getattr(self.edir, 'loan_config', None)
+        annual_rate = config.interest_value if config else Decimal('24.00')
+
+        if rem_principal == 0 and self.status == 'COMPLETED':
+            accrued_interest = Decimal('0.00')
+        else:
+            accrued_interest = round(
+                rem_principal * (annual_rate / Decimal('100.0')) * (Decimal(days_elapsed) / Decimal('365.0')), 
+                2
+            )
+
+        return {
+            'initial_principal': self.principal_amount,
+            'remaining_principal': rem_principal,
+            'days_elapsed': days_elapsed,
+            'accrued_interest_to_date': accrued_interest,
+            'total_due_today': rem_principal + accrued_interest,
+            'total_repaid': self.paid_principal + self.paid_interest,
+            'total_principal_paid': self.paid_principal,
+            'total_interest_paid': self.paid_interest,
+            'annual_rate': annual_rate,
+        }
+    
     @property
     def remaining_balance(self):
         return max(Decimal('0.00'), self.total_payable - self.paid_amount)

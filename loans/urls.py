@@ -19,6 +19,7 @@ urlpatterns = [
     path('<int:loan_id>/remove-guarantor/<int:guarantor_id>/', views.remove_pending_guarantor, name='remove-pending-guarantor'),
     path('<int:loan_id>/cancel/', views.cancel_loan, name='cancel-loan'),
     path('<int:loan_id>/pay/', views.submit_loan_payment, name='submit-loan-payment'),
+    path('<int:loan_id>/disburse/', views.disburse_loan, name='disburse-loan'),
     path('<int:loan_id>/committee-decision/', views.committee_decision, name='committee-decision'),
     path('payment-request/<int:request_id>/approve/', views.approve_loan_payment, name='approve-loan-payment'),
     path('payment-request/<int:request_id>/reject/', views.reject_loan_payment, name='reject-loan-payment'),

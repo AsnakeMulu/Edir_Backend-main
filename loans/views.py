@@ -7,7 +7,7 @@ from rest_framework.response import Response
 from rest_framework import status
 from django.db.models import Q
 from django.db import transaction as db_transaction
-from api.models import EdirUser, TransactionChangeRequest, Transaction, Bank, Deposit
+from api.models import EdirUser, TransactionChangeRequest, Transaction, Bank, Deposit, FeeAssignment, Fee
 from .models import LoanConfig, Loan, LoanGuarantor, LoanCommitteeApproval
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 
@@ -152,15 +152,41 @@ def request_loan(request, edir_id):
             )
 
     # Calculate Interest / Fee
+    # if config.interest_type == 'FLAT':
+    #     interest = config.interest_value
+    # else:
+    #     interest = (amount * config.interest_value) / Decimal('100.0')
+
+    # total_payable = amount + interest
+    # guaranteed_share = total_payable / Decimal(len(guarantor_ids))
+
+    # # Create Loan Record
+    # loan = Loan.objects.create(
+    #     edir_id=edir_id,
+    #     borrower=borrower_edir_user,
+    #     principal_amount=amount,
+    #     interest_amount=interest,
+    #     total_payable=total_payable,
+    #     duration_months=duration,
+    #     status='PENDING_GUARANTORS'
+    # )
+    # In loan/views.py -> inside request_loan:
+
+    # 1. Calculate Interest Pro-Rated by Tenure in Months
     if config.interest_type == 'FLAT':
         interest = config.interest_value
     else:
-        interest = (amount * config.interest_value) / Decimal('100.0')
+        # Annual percentage pro-rated by months: Principal * (Rate / 100) * (Tenure / 12)
+        annual_rate = config.interest_value
+        interest = round(
+            amount * (annual_rate / Decimal('100.0')) * (Decimal(duration) / Decimal('12.0')), 
+            2
+        )
 
     total_payable = amount + interest
-    guaranteed_share = total_payable / Decimal(len(guarantor_ids))
+    guaranteed_share = round(total_payable / Decimal(len(guarantor_ids)), 2)
 
-    # Create Loan Record
+    # 2. Create Loan Record
     loan = Loan.objects.create(
         edir_id=edir_id,
         borrower=borrower_edir_user,
@@ -181,143 +207,6 @@ def request_loan(request, edir_id):
         )
 
     return Response({'message': 'Loan request created.', 'loan_id': loan.id}, status=status.HTTP_201_CREATED)
-
-
-# ==========================================
-# 3. LIST REQUESTS: FOR BORROWER
-# ==========================================
-# @api_view(['GET'])
-# @permission_classes([IsAuthenticated])
-# def my_loan_requests(request, edir_id):
-#     current_edir_user = EdirUser.objects.filter(user=request.user, edir_id=edir_id).first()
-#     if not current_edir_user:
-#         return Response([], status=status.HTTP_200_OK)
-
-#     loans = (
-#         Loan.objects.filter(edir_id=edir_id, borrower=current_edir_user)
-#         .prefetch_related('guarantors__guarantor', 'committee_approvals__committee_member')
-#     )
-
-#     data = []
-#     for l in loans:
-#         data.append({
-#             'id': l.id,
-#             'borrower_id': l.borrower_id,
-#             'principal_amount': str(l.principal_amount),
-#             'interest_amount': str(l.interest_amount),
-#             'total_payable': str(l.total_payable),
-#             'duration_months': l.duration_months,
-#             'status': l.status,
-#             'created_at': l.created_at.strftime('%Y-%m-%d %H:%M'),
-#             'guarantors': [
-#                 {
-#                     'id': g.guarantor.id,
-#                     'name': g.guarantor.full_name,
-#                     'phone_number': g.guarantor.phone_number,
-#                     'status': g.status,
-#                     'guaranteed_amount': str(g.guaranteed_amount)
-#                 } for g in l.guarantors.all()
-#             ],
-#             'committee_approvals': [
-#                 {
-#                     'id': c.committee_member.id,
-#                     'name': c.committee_member.full_name,
-#                     'phone_number': c.committee_member.phone_number,
-#                     'status': c.status,
-#                     'comment': c.comment,
-#                     'decided_at': c.decided_at.strftime('%Y-%m-%d %H:%M') if c.decided_at else None,
-#                 } for c in l.committee_approvals.all()
-#             ]
-#         })
-#     return Response(data, status=status.HTTP_200_OK)
-
-
-# # ==========================================
-# # 4. LIST REQUESTS: FOR INVITED GUARANTOR
-# # ==========================================
-# @api_view(['GET'])
-# @permission_classes([IsAuthenticated])
-# def my_guarantee_requests(request, edir_id):
-#     current_edir_user = EdirUser.objects.filter(
-#         user=request.user, 
-#         edir_id=edir_id, 
-#         status='Active'
-#     ).first()
-
-#     if not current_edir_user:
-#         return Response([], status=status.HTTP_200_OK)
-
-#     combined_requests = []
-
-#     # 1. Peer Guarantor Requests (exclude cancelled loans)
-#     guarantor_invites = LoanGuarantor.objects.filter(
-#         guarantor=current_edir_user,
-#         loan__edir_id=edir_id
-#     ).exclude(loan__status='CANCELLED').select_related('loan__borrower')
-
-#     for inv in guarantor_invites:
-#         combined_requests.append({
-#             'request_type': 'GUARANTOR',
-#             'loan_id': inv.loan.id,
-#             'borrower_name': inv.loan.borrower.full_name,
-#             'borrower_phone': inv.loan.borrower.phone_number,
-#             'guaranteed_amount': str(inv.guaranteed_amount),
-#             'total_payable': str(inv.loan.total_payable),
-#             'status': inv.status,  # PENDING, ACCEPTED, DECLINED, REPLACEMENT_REQUESTED
-#             'created_at': inv.loan.created_at.strftime('%Y-%m-%d %H:%M'),
-#         })
-
-#     # 2. Committee Consensus Tasks (exclude cancelled loans)
-#     if current_edir_user.is_committee:
-#         committee_tasks = (
-#             LoanCommitteeApproval.objects.filter(
-#                 committee_member=current_edir_user,
-#                 loan__edir_id=edir_id
-#             )
-#             .exclude(loan__status__in=['CANCELLED', 'DRAFT'])
-#             .select_related('loan__borrower')
-#             .prefetch_related('loan__guarantors__guarantor')
-#         )
-
-#         for task in committee_tasks:
-#             loan = task.loan
-#             combined_requests.append({
-#                 'request_type': 'COMMITTEE',
-#                 'loan_id': loan.id,
-#                 'borrower_name': loan.borrower.full_name,
-#                 'borrower_phone': loan.borrower.phone_number,
-#                 'principal_amount': str(loan.principal_amount),
-#                 'interest_amount': str(loan.interest_amount),
-#                 'total_payable': str(loan.total_payable),
-#                 'duration_months': loan.duration_months,
-#                 'status': task.status,  # Returns 'PENDING', 'APPROVED', or 'REJECTED' of THIS committee member
-#                 'loan_status': loan.status,
-#                 'decided_at': task.decided_at.strftime('%Y-%m-%d %H:%M') if task.decided_at else None,
-#                 'comment': task.comment,
-#                 'created_at': loan.created_at.strftime('%Y-%m-%d %H:%M'),
-#                 'guarantors': [
-#                     {
-#                         'id': g.guarantor.id,
-#                         'name': g.guarantor.full_name,
-#                         'phone': g.guarantor.phone_number,
-#                         'guaranteed_amount': str(g.guaranteed_amount),
-#                         'status': g.status,
-#                     } for g in loan.guarantors.all()
-#                 ],
-#             })
-
-#     # Priority sorting: PENDING first, then ACCEPTED/APPROVED, then REJECTED/DECLINED
-#     priority_map = {
-#         'PENDING': 0,
-#         'ACCEPTED': 1,
-#         'APPROVED': 1,
-#         'REPLACEMENT_REQUESTED': 2,
-#         'DECLINED': 3,
-#         'REJECTED': 3,
-#     }
-#     combined_requests.sort(key=lambda item: priority_map.get(item.get('status'), 99))
-
-#     return Response(combined_requests, status=status.HTTP_200_OK)
 
 
 # ==========================================
@@ -477,26 +366,10 @@ def committee_decision(request, loan_id):
     decision = request.data.get('decision')
     comment = request.data.get('comment', '')
 
-    if decision not in ['APPROVED', 'REJECTED']:
-        return Response({'error': 'Decision must be APPROVED or REJECTED.'}, status=status.HTTP_400_BAD_REQUEST)
-
-    loan = get_object_or_404(Loan, id=loan_id)
-
-    # Fetch EdirUser profile with committee status
-    committee_edir_user = EdirUser.objects.filter(
-        user=request.user,
-        edir=loan.edir,
-        is_committee=True,
-        status='Active'
-    ).first()
-
-    if not committee_edir_user:
-        return Response({'error': 'You are not an active committee member of this Edir.'}, status=status.HTTP_403_FORBIDDEN)
-
     approval = get_object_or_404(
-        LoanCommitteeApproval,
-        loan=loan,
-        committee_member=committee_edir_user
+        LoanCommitteeApproval, 
+        loan_id=loan_id, 
+        committee_member__user=request.user
     )
 
     approval.status = decision
@@ -504,30 +377,22 @@ def committee_decision(request, loan_id):
     approval.decided_at = timezone.now()
     approval.save()
 
-    # Immediate rejection if any member denies
+    loan = approval.loan
+
     if decision == 'REJECTED':
         loan.status = 'REJECTED'
         loan.save()
-        return Response({'message': 'Loan rejected.'}, status=status.HTTP_200_OK)
+        return Response({'message': 'Loan rejected.'}, status=200)
 
-    # Evaluate approval condition
-    config = LoanConfig.objects.filter(edir=loan.edir).first()
-    requires_consensus = config.requires_all_committee_approval if config else True
-
+    # Check if all committee members approved
     all_approvals = loan.committee_approvals.all()
-    if requires_consensus:
-        if all(a.status == 'APPROVED' for a in all_approvals):
-            loan.status = 'APPROVED'
-            loan.save()
-            return Response({'message': 'Unanimous approval reached. Loan approved.'}, status=status.HTTP_200_OK)
-    else:
-        approved_count = all_approvals.filter(status='APPROVED').count()
-        if approved_count > (all_approvals.count() / 2):
-            loan.status = 'APPROVED'
-            loan.save()
-            return Response({'message': 'Majority approval reached. Loan approved.'}, status=status.HTTP_200_OK)
+    if all(a.status == 'APPROVED' for a in all_approvals):
+        # Move to PENDING_DISBURSEMENT instead of ACTIVE
+        loan.status = 'PENDING_DISBURSEMENT'
+        loan.save()
+        return Response({'message': 'All committee members approved. Loan is ready for disbursement.'}, status=200)
 
-    return Response({'message': 'Decision saved. Awaiting remaining committee members.'}, status=status.HTTP_200_OK)
+    return Response({'message': 'Approval saved. Awaiting remaining committee members.'}, status=200)
 
 
 # ==========================================
@@ -851,37 +716,33 @@ def submit_loan_payment(request, loan_id):
 @permission_classes([IsAuthenticated])
 def approve_loan_payment(request, request_id):
     change_request = get_object_or_404(TransactionChangeRequest, id=request_id)
-
     if change_request.status != "PENDING":
         return Response({'error': f'Request already {change_request.status}.'}, status=400)
 
     payload = change_request.new_value or {}
-    if payload.get("type") != "LOAN_REPAYMENT":
-        return Response({'error': 'Not a loan repayment request.'}, status=400)
-
-    # Committee Verification Check
-    checker_edir_user = EdirUser.objects.filter(
-        user=request.user,
-        edir=change_request.edir,
-        is_committee=True,
-        status='Active'
-    ).first()
-
-    if not checker_edir_user:
-        return Response({'error': 'Unauthorized: Only active committee members can verify payments.'}, status=403)
-
-    if checker_edir_user.id == change_request.maker_id:
-        return Response({'error': 'Maker-Checker violation: You cannot verify your own payment.'}, status=400)
-
-    loan_id = payload.get("loan_id")
-    bank_id = payload.get("bank_id")
+    loan = get_object_or_404(Loan, id=payload.get("loan_id"))
+    bank = get_object_or_404(Bank, id=payload.get("bank_id"))
     payment_amount = Decimal(str(payload.get("amount", 0)))
 
-    loan = get_object_or_404(Loan, id=loan_id)
-    bank = get_object_or_404(Bank, id=bank_id)
+    checker_edir_user = EdirUser.objects.filter(
+        user=request.user, edir=change_request.edir, is_committee=True, status='Active'
+    ).first()
+
+    if not checker_edir_user or checker_edir_user.id == change_request.maker_id:
+        return Response({'error': 'Unauthorized or Maker-Checker violation.'}, status=403)
+
+    financials = loan.get_live_financials(as_of=timezone.now())
+    accrued_interest = financials['accrued_interest_to_date']
 
     with db_transaction.atomic():
-        # 1. Create Deposit Record
+        if payment_amount >= accrued_interest:
+            interest_portion = accrued_interest
+            principal_portion = payment_amount - accrued_interest
+        else:
+            interest_portion = payment_amount
+            principal_portion = Decimal('0.00')
+
+        # 1. Deposit
         deposit = Deposit.objects.create(
             transaction_type="PAYMENT",
             payment_method="TRANSFER",
@@ -892,11 +753,11 @@ def approve_loan_payment(request, request_id):
             payment_status="Paid"
         )
 
-        # 2. Increase Bank Balance
+        # 2. Update Bank
         bank.amount += int(payment_amount)
         bank.save()
 
-        # 3. Create Transaction Record
+        # 3. Actual Transaction that is approved
         trx = Transaction.objects.create(
             edir=loan.edir,
             transaction_type="PAYMENT",
@@ -912,23 +773,30 @@ def approve_loan_payment(request, request_id):
         change_request.checker = checker_edir_user
         change_request.trx = trx
         change_request.approved_at = timezone.now()
-        change_request.comment = request.data.get('comment', 'Approved by committee')
         change_request.save()
 
-        # 5. Update Loan Balance & Complete if zero balance
-        loan.paid_amount += payment_amount
-        if loan.paid_amount >= loan.total_payable:
+        # 5. EXECUTE FeeAssignment.objects.create
+        if loan.fee:
+            FeeAssignment.objects.create(
+                fee=loan.fee,              # The loan disbursement expense
+                user=loan.borrower,        # Loan requester
+                transaction=trx            # The approved repayment transaction
+            )
+
+        # 6. Update Loan Balances
+        loan.paid_interest += interest_portion
+        loan.paid_principal += principal_portion
+        loan.last_interest_date = timezone.now()
+
+        if loan.paid_principal >= loan.principal_amount:
             loan.status = 'COMPLETED'
-        elif loan.status == 'APPROVED':
-            loan.status = 'ACTIVE'
         loan.save()
 
     return Response({
-        'message': 'Payment approved. Deposit & Transaction recorded. Loan balance updated.',
-        'remaining_balance': str(loan.remaining_balance),
-        'remaining_principal': str(loan.remaining_principal),
-        'remaining_fee': str(loan.remaining_fee),
-    }, status=status.HTTP_200_OK)
+        'message': 'Payment approved. FeeAssignment recorded.',
+        'financials': loan.get_live_financials()
+    }, status=200)
+
 
 
 # ==========================================
@@ -969,16 +837,16 @@ def reject_loan_payment(request, request_id):
 def my_loan_requests(request, edir_id):
     current_edir_user = EdirUser.objects.filter(user=request.user, edir_id=edir_id).first()
     if not current_edir_user:
-        return Response([], status=status.HTTP_200_OK)
+        return Response([], status=200)
 
-    loans = (
-        Loan.objects.filter(edir_id=edir_id, borrower=current_edir_user)
-        .prefetch_related('guarantors__guarantor', 'committee_approvals__committee_member')
+    loans = Loan.objects.filter(edir_id=edir_id, borrower=current_edir_user).prefetch_related(
+        'guarantors__guarantor', 'committee_approvals__committee_member'
     )
 
     data = []
     for l in loans:
-        # Fetch payment requests for this loan
+        fin = l.get_live_financials()
+
         payment_requests = TransactionChangeRequest.objects.filter(
             edir_id=edir_id,
             new_value__type="LOAN_REPAYMENT",
@@ -990,8 +858,9 @@ def my_loan_requests(request, edir_id):
                 'id': pr.id,
                 'amount': str(pr.new_value.get('amount', 0)),
                 'bank_name': pr.new_value.get('bank_name', ''),
+                'borrower_name': l.borrower.full_name,       # <--- ADD THIS
+                'borrower_phone': l.borrower.phone_number, 
                 'status': pr.status,
-                'comment': pr.comment,
                 'image': pr.image.url if pr.image else None,
                 'created_at': pr.created_at.strftime('%Y-%m-%d %H:%M'),
             }
@@ -1001,16 +870,21 @@ def my_loan_requests(request, edir_id):
         data.append({
             'id': l.id,
             'borrower_id': l.borrower_id,
-            'principal_amount': str(l.principal_amount),
-            'interest_amount': str(l.interest_amount),
-            'total_payable': str(l.total_payable),
-            'paid_amount': str(l.paid_amount),
-            'remaining_balance': str(l.remaining_balance),
-            'remaining_principal': str(l.remaining_principal),
-            'remaining_fee': str(l.remaining_fee),
-            'monthly_installment': str(l.monthly_installment),
+            'borrower_user_id': l.borrower.user_id,
+            'borrower_name': l.borrower.full_name,       # <--- ADD THIS
+            'borrower_phone': l.borrower.phone_number, 
+            'initial_principal': str(fin['initial_principal']),
+            'remaining_principal': str(fin['remaining_principal']),
+            'total_repaid': str(fin['total_repaid']),
+            'total_principal_paid': str(fin['total_principal_paid']),
+            'total_interest_paid': str(fin['total_interest_paid']),
+            'accrued_interest_to_date': str(fin['accrued_interest_to_date']),
+            'total_due_today': str(fin['total_due_today']),
+            'days_elapsed': fin['days_elapsed'],
+            'annual_rate': str(fin['annual_rate']),
             'duration_months': l.duration_months,
             'status': l.status,
+            'disbursed_at': l.disbursed_at.strftime('%Y-%m-%d') if l.disbursed_at else None,
             'created_at': l.created_at.strftime('%Y-%m-%d %H:%M'),
             'guarantors': [
                 {
@@ -1032,8 +906,7 @@ def my_loan_requests(request, edir_id):
             'payments': payments_data
         })
 
-    return Response(data, status=status.HTTP_200_OK)
-
+    return Response(data, status=200)
 
 # ==========================================
 # 6. UPDATED MY_GUARANTEE_REQUESTS (INCLUDE PENDING PAYMENT APPROVALS)
@@ -1076,8 +949,10 @@ def my_guarantee_requests(request, edir_id):
 
         for task in committee_tasks:
             loan = task.loan
+            is_disbursement_pending = (loan.status == 'PENDING_DISBURSEMENT')
             combined_requests.append({
                 'request_type': 'COMMITTEE',
+                'id': loan.id, 
                 'loan_id': loan.id,
                 'borrower_name': loan.borrower.full_name,
                 'borrower_phone': loan.borrower.phone_number,
@@ -1085,7 +960,13 @@ def my_guarantee_requests(request, edir_id):
                 'interest_amount': str(loan.interest_amount),
                 'total_payable': str(loan.total_payable),
                 'duration_months': loan.duration_months,
-                'status': task.status,
+                'status': 'PENDING_DISBURSEMENT' if is_disbursement_pending else task.status,
+                # 'status': task.status,
+                'vote_status': task.status,
+                'loan_status': loan.status,
+                'is_self_loan': (loan.borrower.user_id == request.user.id),
+                'decided_at': task.decided_at.strftime('%Y-%m-%d %H:%M') if task.decided_at else None,
+                'comment': task.comment,
                 'created_at': loan.created_at.strftime('%Y-%m-%d %H:%M'),
                 'guarantors': [
                     {
@@ -1097,19 +978,51 @@ def my_guarantee_requests(request, edir_id):
                 ],
             })
 
-        # 3. Committee Payment Approvals (Maker-Checker Queue)
+        # # 3. Committee Payment Approvals (Maker-Checker Queue)
+        # payment_requests = (
+        #     TransactionChangeRequest.objects.filter(
+        #         edir_id=edir_id,
+        #         new_value__type="LOAN_REPAYMENT"
+        #     )
+        #     .exclude(maker=current_edir_user)  # Cannot verify own payments
+        #     .select_related('user')
+        #     .order_by('-created_at')
+        # )
+
+        # for pr in payment_requests:
+        #     payload = pr.new_value or {}
+        #     combined_requests.append({
+        #         'request_type': 'PAYMENT_VERIFICATION',
+        #         'payment_request_id': pr.id,
+        #         'loan_id': payload.get('loan_id'),
+        #         'borrower_name': pr.user.full_name if pr.user else 'Member',
+        #         'borrower_phone': pr.user.phone_number if pr.user else '',
+        #         'amount': str(payload.get('amount', 0)),
+        #         'bank_name': payload.get('bank_name', ''),
+        #         'account_number': payload.get('account_number', ''),
+        #         'image': pr.image.url if pr.image else None,
+        #         'status': pr.status,
+        #         'comment': pr.comment,
+        #         'created_at': pr.created_at.strftime('%Y-%m-%d %H:%M'),
+        #     })
+# In loan/views.py -> inside my_guarantee_requests:
+
+    # 3. Committee Payment Approvals (Maker-Checker Queue)
+    if current_edir_user.is_committee:
         payment_requests = (
             TransactionChangeRequest.objects.filter(
                 edir_id=edir_id,
                 new_value__type="LOAN_REPAYMENT"
             )
-            .exclude(maker=current_edir_user)  # Cannot verify own payments
-            .select_related('user')
+            # Removed the .exclude(maker=current_edir_user) so committee can view their own submissions too!
+            .select_related('user', 'maker')
             .order_by('-created_at')
         )
 
         for pr in payment_requests:
             payload = pr.new_value or {}
+            is_self = (pr.maker_id == current_edir_user.id)
+
             combined_requests.append({
                 'request_type': 'PAYMENT_VERIFICATION',
                 'payment_request_id': pr.id,
@@ -1122,11 +1035,12 @@ def my_guarantee_requests(request, edir_id):
                 'image': pr.image.url if pr.image else None,
                 'status': pr.status,
                 'comment': pr.comment,
+                'is_self_submission': is_self, # Flag to prevent self-approval on frontend
                 'created_at': pr.created_at.strftime('%Y-%m-%d %H:%M'),
             })
-
     priority_map = {
         'PENDING': 0,
+        'PENDING_DISBURSEMENT': 0,
         'ACCEPTED': 1,
         'APPROVED': 1,
         'REPLACEMENT_REQUESTED': 2,
@@ -1135,3 +1049,68 @@ def my_guarantee_requests(request, edir_id):
     }
     combined_requests.sort(key=lambda item: priority_map.get(item.get('status'), 99))
     return Response(combined_requests, status=status.HTTP_200_OK)
+
+# ==========================================
+# 2. CONFIRM & DISBURSE LOAN (EXECUTES Fee.objects.create)
+# ==========================================
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def disburse_loan(request, loan_id):
+    loan = get_object_or_404(Loan, id=loan_id)
+
+    # Committee permission check
+    committee_user = EdirUser.objects.filter(
+        user=request.user, 
+        edir=loan.edir, 
+        is_committee=True, 
+        status='Active'
+    ).first()
+
+    if not committee_user:
+            return Response({'error': 'Unauthorized: Only committee members can disburse loans.'}, status=403)
+    if committee_user.id == loan.borrower_id or loan.borrower.user_id == request.user.id:
+            return Response({'error': 'Maker-Checker violation: You cannot disburse your own loan.'}, status=400)
+
+        # if loan.status != 'PENDING_DISBURSEMENT':
+        #     return Response({'error': f'Cannot disburse a loan in {loan.status} status.'}, status=400)
+    if loan.status != 'PENDING_DISBURSEMENT':
+        return Response({'error': f'Cannot disburse a loan in {loan.status} status.'}, status=400)
+
+    payment_date = request.data.get('payment_date', timezone.now().date())
+    name = request.data.get('name', f"Loan #{loan.id} - {loan.borrower.full_name}")
+    reason = request.data.get('reason', f"Loan Disbursement for {loan.borrower.full_name}")
+    amount = loan.principal_amount
+
+    with db_transaction.atomic():
+        # Get or create 'Loan' category for this Edir
+        # category, _ = Category.objects.get_or_create(
+        #     name="Loan",
+        #     edir=loan.edir,
+        #     defaults={"status": "Active"}
+        # )
+
+        # Execute Fee.objects.create
+        expense = Fee.objects.create(
+            edir=loan.edir,
+            category="Loan",
+            supported_member=loan.borrower,
+            payment_date=payment_date,
+            name=name,
+            reason=reason,
+            amount=amount,
+            status="Active",
+            fee_type="Expense",
+        )
+
+        # Update loan record: set fee, change status to ACTIVE, start interest clock
+        loan.fee = expense
+        loan.status = 'ACTIVE'
+        loan.disbursed_at = timezone.now()
+        loan.last_interest_date = timezone.now()
+        loan.save()
+
+    return Response({
+        'message': f'Loan #{loan.id} successfully disbursed. Expense record #{expense.id} created.',
+        'fee_id': expense.id,
+        'status': loan.status
+    }, status=status.HTTP_201_CREATED)
