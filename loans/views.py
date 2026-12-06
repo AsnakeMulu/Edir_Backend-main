@@ -247,7 +247,7 @@ def request_loan(request, edir_id):
         edir_id=edir_id,
         borrower=borrower_edir_user,
         principal_amount=amount,
-        interest_amount=interest,        # ✅ ADD THIS
+        interest_amount=interest,
         total_payable=total_payable, 
         duration_months=duration,
         status='PENDING_GUARANTORS'
