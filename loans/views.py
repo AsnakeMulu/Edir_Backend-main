@@ -19,24 +19,75 @@ def get_active_guarantee_count(edir_user_id):
         loan__status__in=['PENDING_COMMITTEE', 'APPROVED', 'ACTIVE']
     ).count()
 
+# In loan/views.py:
+
+def get_borrower_ongoing_debt(borrower_edir_user_id, edir_id):
+    """
+    Calculates total current debt for a borrower:
+    1. Pending loans: requested principal_amount
+    2. Active/Approved loans: Remaining Principal + Accrued Daily Interest to Date
+       (Dynamically reduced whenever the member makes a repayment!)
+    """
+    ongoing_loans = Loan.objects.filter(
+        edir_id=edir_id,
+        borrower_id=borrower_edir_user_id,
+        status__in=[
+            'PENDING_GUARANTORS',
+            'GUARANTOR_REJECTED',
+            'PENDING_COMMITTEE',
+            'PENDING_DISBURSEMENT',
+            'APPROVED',
+            'ACTIVE',
+        ]
+    )
+
+    total_debt = Decimal('0.00')
+
+    for loan in ongoing_loans:
+        if loan.status in ['ACTIVE', 'APPROVED']:
+            # Uses live financials: Remaining Principal + Accrued Interest to Date
+            financials = loan.get_live_financials()
+            total_debt += financials['total_due_today']
+        else:
+            # Pending loan: requested principal
+            total_debt += loan.principal_amount
+
+    return round(total_debt, 2)
+
 def get_member_guarantee_metrics(edir_user_id, edir_id):
-    active_guarantees = LoanGuarantor.objects.filter(
+    """
+    Calculates live liability exposure for a guarantor across:
+    1. PENDING loans where guarantor clicked ACCEPTED: agreed liability share.
+    2. ACTIVE loans: dynamically reduced remaining balance / accepted guarantors count.
+    """
+    guarantees = LoanGuarantor.objects.filter(
         guarantor_id=edir_user_id,
         loan__edir_id=edir_id,
         status='ACCEPTED',
-        loan__status__in=['PENDING_COMMITTEE', 'APPROVED', 'ACTIVE']
+        loan__status__in=[
+            'PENDING_GUARANTORS',
+            'GUARANTOR_REJECTED',
+            'PENDING_COMMITTEE',
+            'PENDING_DISBURSEMENT',
+            'APPROVED',
+            'ACTIVE',
+        ]
     ).select_related('loan')
 
-    count = active_guarantees.count()
+    count = guarantees.count()
     total_liability = Decimal('0.00')
 
-    for g in active_guarantees:
+    for g in guarantees:
         loan = g.loan
-        total_guarantors = loan.guarantors.filter(status='ACCEPTED').count() or 1
-        liability_portion = loan.remaining_balance / Decimal(total_guarantors)
-        total_liability += liability_portion
+        if loan.status in ['ACTIVE', 'APPROVED']:
+            total_accepted = loan.guarantors.filter(status='ACCEPTED').count() or 1
+            # Automatically shrinks as the borrower repays down the balance!
+            live_share = loan.remaining_balance / Decimal(total_accepted)
+            total_liability += live_share
+        else:
+            total_liability += Decimal(str(g.guaranteed_amount or Decimal('0.00')))
 
-    return count, total_liability
+    return count, round(total_liability, 2)
 
 # ==========================================
 # 1. LOAN CONFIGURATION (GET & PUT)
@@ -56,6 +107,8 @@ def loan_config_detail(request, edir_id):
             'min_amount': str(config.min_amount),
             'max_amount': str(config.max_amount),
             'min_guarantors': config.min_guarantors,
+            'max_loans_per_borrower': config.max_loans_per_borrower,
+            'max_ongoing_loan_amount_per_borrower': str(config.max_ongoing_loan_amount_per_borrower), # NEW
             'max_active_guarantees_per_member': config.max_active_guarantees_per_member,
             'max_guarantee_liability_per_member': str(config.max_guarantee_liability_per_member),
             'max_duration_months': config.max_duration_months,
@@ -77,6 +130,11 @@ def loan_config_detail(request, edir_id):
             config.min_amount = Decimal(str(data.get('min_amount', config.min_amount)))
             config.max_amount = Decimal(str(data.get('max_amount', config.max_amount)))
             config.min_guarantors = int(data.get('min_guarantors', config.min_guarantors))
+            config.max_loans_per_borrower = int(data.get('max_loans_per_borrower', 1))
+            # Save new borrower debt ceiling
+            config.max_ongoing_loan_amount_per_borrower = Decimal(
+                str(data.get('max_ongoing_loan_amount_per_borrower', 50000.00))
+            )
             config.max_active_guarantees_per_member = int(data.get('max_active_guarantees_per_member', 3))
             config.max_guarantee_liability_per_member = Decimal(str(data.get('max_guarantee_liability_per_member', 20000.00)))
             config.max_duration_months = int(data.get('max_duration_months', config.max_duration_months))
@@ -93,121 +151,117 @@ def loan_config_detail(request, edir_id):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def request_loan(request, edir_id):
-    # 1. Fetch Borrower EdirUser profile
     borrower_edir_user = EdirUser.objects.filter(
-        user=request.user,
-        edir_id=edir_id,
-        status='Active'
+        user=request.user, edir_id=edir_id, status='Active'
     ).first()
 
     if not borrower_edir_user:
-        return Response({'error': 'You are not an active member of this Edir.'}, status=status.HTTP_403_FORBIDDEN)
+        return Response({'error': 'You are not an active member of this Edir.'}, status=403)
 
     config = get_object_or_404(LoanConfig, edir_id=edir_id)
     if not config.enabled:
-        return Response({'error': 'Loans are disabled for this Edir.'}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'error': 'Loans are disabled for this Edir.'}, status=400)
 
     data = request.data
     try:
         amount = Decimal(str(data.get('amount', 0)))
         duration = int(data.get('duration_months', 6))
-        # Expecting a list of EdirUser IDs (not CustomUser IDs)
         guarantor_ids = [int(gid) for gid in data.get('guarantor_ids', [])]
     except (ValueError, TypeError):
-        return Response({'error': 'Invalid request parameters.'}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'error': 'Invalid request parameters.'}, status=400)
 
-    # Validations
     if amount < config.min_amount or amount > config.max_amount:
-        return Response(
-            {'error': f'Loan amount must be between {config.min_amount} and {config.max_amount} ETB.'},
-            status=status.HTTP_400_BAD_REQUEST
-        )
+        return Response({'error': f'Loan amount must be between {config.min_amount} and {config.max_amount} ETB.'}, status=400)
 
-    if len(guarantor_ids) < config.min_guarantors:
-        return Response(
-            {'error': f'A minimum of {config.min_guarantors} guarantors is required.'},
-            status=status.HTTP_400_BAD_REQUEST
-        )
-
-    if borrower_edir_user.id in guarantor_ids:
-        return Response({'error': 'You cannot select yourself as a guarantor.'}, status=status.HTTP_400_BAD_REQUEST)
-
-    # Validate that all selected guarantors are active EdirUsers of THIS Edir
-    valid_guarantors = EdirUser.objects.filter(
-        id__in=guarantor_ids,
+    # --- 1. BORROWER LOAN COUNT CHECK ---
+    ongoing_loans_count = Loan.objects.filter(
         edir_id=edir_id,
-        status='Active'
-    )
+        borrower=borrower_edir_user,
+        status__in=[
+            'PENDING_GUARANTORS', 'GUARANTOR_REJECTED',
+            'PENDING_COMMITTEE', 'PENDING_DISBURSEMENT',
+            'APPROVED', 'ACTIVE'
+        ]
+    ).count()
 
-    if valid_guarantors.count() != len(guarantor_ids):
-        return Response({'error': 'One or more selected guarantors are not active members of this Edir.'}, status=status.HTTP_400_BAD_REQUEST)
+    max_loans_count = getattr(config, 'max_loans_per_borrower', 1)
+    if ongoing_loans_count >= max_loans_count:
+        return Response({
+            'error': f'Loan count limit reached: You have {ongoing_loans_count} ongoing loan(s) (pending or active). Policy limit is {max_loans_count}.'
+        }, status=400)
 
-    # Check active guarantee limits per member
-    for guarantor in valid_guarantors:
-        active_count = get_active_guarantee_count(guarantor.id)
-        if active_count >= config.max_active_guarantees_per_member:
-            return Response(
-                {'error': f'{guarantor.full_name} has reached the active guarantee limit ({config.max_active_guarantees_per_member}).'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-    # Calculate Interest / Fee
-    # if config.interest_type == 'FLAT':
-    #     interest = config.interest_value
-    # else:
-    #     interest = (amount * config.interest_value) / Decimal('100.0')
-
-    # total_payable = amount + interest
-    # guaranteed_share = total_payable / Decimal(len(guarantor_ids))
-
-    # # Create Loan Record
-    # loan = Loan.objects.create(
-    #     edir_id=edir_id,
-    #     borrower=borrower_edir_user,
-    #     principal_amount=amount,
-    #     interest_amount=interest,
-    #     total_payable=total_payable,
-    #     duration_months=duration,
-    #     status='PENDING_GUARANTORS'
-    # )
     # In loan/views.py -> inside request_loan:
 
-    # 1. Calculate Interest Pro-Rated by Tenure in Months
+    # Check Borrower Total Ongoing Debt Ceiling
+    current_debt = get_borrower_ongoing_debt(borrower_edir_user.id, edir_id)
+    max_debt_ceiling = getattr(config, 'max_ongoing_loan_amount_per_borrower', Decimal('50000.00'))
+
+    if (current_debt + amount) > max_debt_ceiling:
+        available_limit = max(Decimal('0.00'), max_debt_ceiling - current_debt)
+        return Response({
+            'error': (
+                f'Debt ceiling exceeded: Your current ongoing debt is {current_debt:,.2f} ETB '
+                f'(includes pending requests, unpaid active principal, and accrued interest to date). '
+                f'Requesting {amount:,.2f} ETB would bring total debt to {(current_debt + amount):,.2f} ETB, '
+                f'exceeding the policy ceiling of {max_debt_ceiling:,.2f} ETB. '
+                f'Maximum you can currently borrow is {available_limit:,.2f} ETB.'
+            )
+        }, status=400)
+
+    if len(guarantor_ids) < config.min_guarantors:
+        return Response({'error': f'A minimum of {config.min_guarantors} guarantors is required.'}, status=400)
+
+    if borrower_edir_user.id in guarantor_ids:
+        return Response({'error': 'You cannot select yourself as a guarantor.'}, status=400)
+
+    valid_guarantors = EdirUser.objects.filter(id__in=guarantor_ids, edir_id=edir_id, status='Active')
+    if valid_guarantors.count() != len(guarantor_ids):
+        return Response({'error': 'One or more selected guarantors are not active members of this Edir.'}, status=400)
+
+    # Calculate pro-rated interest & share
     if config.interest_type == 'FLAT':
         interest = config.interest_value
     else:
-        # Annual percentage pro-rated by months: Principal * (Rate / 100) * (Tenure / 12)
         annual_rate = config.interest_value
-        interest = round(
-            amount * (annual_rate / Decimal('100.0')) * (Decimal(duration) / Decimal('12.0')), 
-            2
-        )
+        interest = round(amount * (annual_rate / Decimal('100.0')) * (Decimal(duration) / Decimal('12.0')), 2)
 
     total_payable = amount + interest
     guaranteed_share = round(total_payable / Decimal(len(guarantor_ids)), 2)
 
-    # 2. Create Loan Record
+    # --- 3. GUARANTOR LIMITS CHECK (COUNT & DYNAMICALLY REDUCED LIABILITY) ---
+    for g in valid_guarantors:
+        count, liability = get_member_guarantee_metrics(g.id, edir_id)
+
+        if count >= config.max_active_guarantees_per_member:
+            return Response({
+                'error': f'{g.full_name} has reached the limit of {config.max_active_guarantees_per_member} ongoing guaranteed loans.'
+            }, status=400)
+
+        # Verified against live liability (which shrank when previous borrowers made repayments)
+        if (liability + guaranteed_share) > config.max_guarantee_liability_per_member:
+            return Response({
+                'error': f'{g.full_name} will exceed the maximum liability limit ({config.max_guarantee_liability_per_member} ETB). Current committed liability: {liability} ETB, Proposed: {guaranteed_share} ETB.'
+            }, status=400)
+
     loan = Loan.objects.create(
         edir_id=edir_id,
         borrower=borrower_edir_user,
         principal_amount=amount,
-        interest_amount=interest,
-        total_payable=total_payable,
+        interest_amount=interest,        # ✅ ADD THIS
+        total_payable=total_payable, 
         duration_months=duration,
         status='PENDING_GUARANTORS'
     )
 
-    # Create Guarantor entries
-    for guarantor in valid_guarantors:
+    for g in valid_guarantors:
         LoanGuarantor.objects.create(
             loan=loan,
-            guarantor=guarantor,
+            guarantor=g,
             guaranteed_amount=guaranteed_share,
             status='PENDING'
         )
 
-    return Response({'message': 'Loan request created.', 'loan_id': loan.id}, status=status.HTTP_201_CREATED)
-
+    return Response({'message': 'Loan request created.', 'loan_id': loan.id}, status=201)
 
 # ==========================================
 # 5. GUARANTOR ACTION: ACCEPT / DECLINE (STAGE 2)
@@ -463,6 +517,7 @@ def get_eligible_guarantors(request, edir_id):
     ineligible_list = []
 
     for m in members:
+        # Evaluates both pending accepted guarantees and active loans
         count, liability = get_member_guarantee_metrics(m.id, edir_id)
         is_eligible = (count < max_count) and (liability < max_liability)
 
@@ -482,9 +537,7 @@ def get_eligible_guarantors(request, edir_id):
         else:
             ineligible_list.append(item)
 
-    # Eligible members first, disabled/ineligible at the very end
-    final_list = eligible_list + ineligible_list
-    return Response(final_list[:30], status=200)
+    return Response((eligible_list + ineligible_list)[:30], status=200)
 
 
 # ==========================================
@@ -753,11 +806,11 @@ def approve_loan_payment(request, request_id):
             payment_status="Paid"
         )
 
-        # 2. Update Bank
+        # 2. Bank Balance
         bank.amount += int(payment_amount)
         bank.save()
 
-        # 3. Actual Transaction that is approved
+        # 3. Transaction
         trx = Transaction.objects.create(
             edir=loan.edir,
             transaction_type="PAYMENT",
@@ -775,29 +828,56 @@ def approve_loan_payment(request, request_id):
         change_request.approved_at = timezone.now()
         change_request.save()
 
-        # 5. EXECUTE FeeAssignment.objects.create
+        # 5. Link FeeAssignment
         if loan.fee:
             FeeAssignment.objects.create(
-                fee=loan.fee,              # The loan disbursement expense
-                user=loan.borrower,        # Loan requester
-                transaction=trx            # The approved repayment transaction
+                fee=loan.fee,
+                user=loan.borrower,
+                transaction=trx
             )
 
-        # 6. Update Loan Balances
+        # # 6. Update Loan Balances
+        # loan.paid_interest += interest_portion
+        # loan.paid_principal += principal_portion
+        # loan.last_interest_date = timezone.now()
+
+        # if loan.paid_principal >= loan.principal_amount:
+        #     loan.status = 'COMPLETED'
+        # loan.save()
+
+        # # 7. REDUCE GUARANTORS' STORED LIABILITY IN DATABASE!
+        # accepted_guarantors = loan.guarantors.filter(status='ACCEPTED')
+        # if accepted_guarantors.exists():
+        #     new_reduced_share = round(loan.remaining_balance / Decimal(accepted_guarantors.count()), 2)
+        #     accepted_guarantors.update(guaranteed_amount=new_reduced_share)
+
+        # In loan/views.py -> inside approve_loan_payment:
+
+        # 6. Update Loan Balances (Repaid amount is SUBTRACTED from debt)
         loan.paid_interest += interest_portion
         loan.paid_principal += principal_portion
+        loan.paid_amount += payment_amount   # Sync total paid
         loan.last_interest_date = timezone.now()
 
+        # If principal is fully paid, mark completed
         if loan.paid_principal >= loan.principal_amount:
             loan.status = 'COMPLETED'
         loan.save()
 
+        # 7. Dynamically Reduce Guarantor Liabilities
+        accepted_guarantors = loan.guarantors.filter(status='ACCEPTED')
+        if accepted_guarantors.exists():
+            # As principal decreases, guarantor liability decreases
+            new_reduced_share = round(
+                (loan.principal_amount - loan.paid_principal) / Decimal(accepted_guarantors.count()), 
+                2
+            )
+            accepted_guarantors.update(guaranteed_amount=new_reduced_share)
+
     return Response({
-        'message': 'Payment approved. FeeAssignment recorded.',
+        'message': f'Payment approved: {interest_portion} ETB to interest, {principal_portion} ETB to principal. Guarantor liabilities reduced to {new_reduced_share} ETB each.',
         'financials': loan.get_live_financials()
     }, status=200)
-
-
 
 # ==========================================
 # 4. REJECT LOAN REPAYMENT (CHECKER)

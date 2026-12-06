@@ -17,13 +17,23 @@ class LoanConfig(models.Model):
     min_amount = models.DecimalField(max_digits=10, decimal_places=2, default=1000.00)
     max_amount = models.DecimalField(max_digits=10, decimal_places=2, default=50000.00)
     min_guarantors = models.PositiveIntegerField(default=2)
-    
-    # Dynamic Limits
-    max_active_guarantees_per_member = models.PositiveIntegerField(default=3)  # Max 3 persons
-    max_guarantee_liability_per_member = models.DecimalField(                  # Max 20,000 ETB
+
+    # 1. Borrower Count Limit (Max ongoing loans: Pending + Active)
+    max_loans_per_borrower = models.PositiveIntegerField(default=1)
+
+    # 2. NEW: Borrower Debt Amount Ceiling (Max total unpaid amount: Pending + Active)
+    max_ongoing_loan_amount_per_borrower = models.DecimalField(
+        max_digits=12, decimal_places=2, default=50000.00
+    )
+
+    # 3. Guarantor Count Limit (Pending Accepted + Active)
+    max_active_guarantees_per_member = models.PositiveIntegerField(default=3)
+
+    # 4. Guarantor Liability Ceiling (Pending Accepted + Active after payment reductions)
+    max_guarantee_liability_per_member = models.DecimalField(
         max_digits=12, decimal_places=2, default=20000.00
     )
-    
+
     max_duration_months = models.PositiveIntegerField(default=6)
     requires_all_committee_approval = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
