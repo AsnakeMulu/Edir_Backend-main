@@ -1,6 +1,8 @@
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
 from django.db import models
 import uuid
+import random
+import string
 
 GENDER_CHOICES = [
     ('Male', 'Male'),
@@ -16,6 +18,14 @@ STATUS = [
         ('Active', 'Active'),
         ('Not Active', 'Not Active'),
     ]
+
+def generate_invitation_code():
+    # Generates a 6-character alphanumeric uppercase code (e.g., ED7A2B)
+    characters = string.ascii_uppercase + string.digits
+    while True:
+        code = ''.join(random.choices(characters, k=6))
+        if not Edir.objects.filter(invitation_code=code).exists():
+            return code
 
 class CustomUserManager(BaseUserManager):
     def create_user(
@@ -100,11 +110,25 @@ class Edir(models.Model):
     meeting_place = models.CharField(max_length=155, blank=True, null=True)
     is_popular = models.BooleanField(default=False)
     status = models.CharField(max_length=20, choices=STATUS, default='Active')
+    invitation_code = models.CharField(
+        max_length=10, 
+        unique=True, 
+        blank=True, 
+        null=True,
+        default=generate_invitation_code
+    )
     created_date = models.DateField(auto_now_add=True)
     updated_date = models.DateTimeField(null=True, blank=True)
 
+    def save(self, *args, **kwargs):
+        if not self.invitation_code:
+            self.invitation_code = generate_invitation_code()
+        super().save(*args, **kwargs)
+
     def __str__(self):
-        return self.name
+        return f"{self.name} ({self.invitation_code})"
+    # def __str__(self):
+    #     return self.name
 
 class EdirUser(models.Model):
     STATUS_CHOICES = [

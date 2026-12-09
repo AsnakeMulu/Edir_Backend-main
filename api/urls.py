@@ -39,6 +39,7 @@ urlpatterns = [
 
     #Edir related endpoints
     path("edir/add/", views.add_edir, name="add_edir"), #New Edir
+    path('edir/search_by_code/', views.search_edir_by_code, name='search_edir_by_code'),
     path("user/", views.get_user_with_edirs, name="user-with-edirs"), # Dashboard
     path("user_edirs/", views.get_user_edirs, name="user-edirs"),
     path("popular_edirs/", views.get_popular_edirs, name="popular-edirs"),

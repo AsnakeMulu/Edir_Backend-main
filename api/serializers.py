@@ -264,10 +264,12 @@ class EdirSerializer(serializers.ModelSerializer):
             "meeting_date",
             "meeting_place",
             "penalty_configuration",
+            "invitation_code"
         ] 
         read_only_fields = (
             "is_popular",
             "status",
+            "invitation_code"
         )
 
 class EdirDetailSerializer(serializers.ModelSerializer):

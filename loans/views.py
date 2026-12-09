@@ -172,7 +172,21 @@ def request_loan(request, edir_id):
 
     if amount < config.min_amount or amount > config.max_amount:
         return Response({'error': f'Loan amount must be between {config.min_amount} and {config.max_amount} ETB.'}, status=400)
+# In loan/views.py -> inside request_loan:
 
+    raw_duration = request.data.get('duration_months')
+    if raw_duration is None or str(raw_duration).strip() == '':
+        return Response({'error': 'Tenure (duration in months) is required.'}, status=400)
+    
+    try:
+        duration = int(raw_duration)
+        if duration <= 0:
+            return Response({'error': 'Tenure must be at least 1 month.'}, status=400)
+        if config and duration > config.max_duration_months:
+            return Response({'error': f'Tenure cannot exceed policy maximum of {config.max_duration_months} months.'}, status=400)
+    except (ValueError, TypeError):
+        return Response({'error': 'Invalid tenure value.'}, status=400)
+    
     # --- 1. BORROWER LOAN COUNT CHECK ---
     ongoing_loans_count = Loan.objects.filter(
         edir_id=edir_id,
@@ -226,7 +240,8 @@ def request_loan(request, edir_id):
         interest = round(amount * (annual_rate / Decimal('100.0')) * (Decimal(duration) / Decimal('12.0')), 2)
 
     total_payable = amount + interest
-    guaranteed_share = round(total_payable / Decimal(len(guarantor_ids)), 2)
+    # guaranteed_share = round(total_payable / Decimal(len(guarantor_ids)), 2)
+    guaranteed_share = round(amount / Decimal(len(guarantor_ids)), 2)
 
     # --- 3. GUARANTOR LIMITS CHECK (COUNT & DYNAMICALLY REDUCED LIABILITY) ---
     for g in valid_guarantors:
@@ -242,7 +257,7 @@ def request_loan(request, edir_id):
             return Response({
                 'error': f'{g.full_name} will exceed the maximum liability limit ({config.max_guarantee_liability_per_member} ETB). Current committed liability: {liability} ETB, Proposed: {guaranteed_share} ETB.'
             }, status=400)
-
+        
     loan = Loan.objects.create(
         edir_id=edir_id,
         borrower=borrower_edir_user,
@@ -393,8 +408,8 @@ def replace_guarantor(request, loan_id):
         return Response({'error': 'Guarantor cannot be replaced or does not exist.'}, status=status.HTTP_400_BAD_REQUEST)
 
     total_count = loan.guarantors.count()
-    share = loan.total_payable / Decimal(total_count)
-
+    # share = loan.total_payable / Decimal(total_count)
+    share = round(loan.principal_amount / Decimal(total_count), 2) 
     target_entry.delete()
     LoanGuarantor.objects.create(
         loan=loan,
@@ -452,25 +467,74 @@ def committee_decision(request, loan_id):
 # ==========================================
 # 8. DETAILED LOAN AUDIT SCREEN
 # ==========================================
+# In loan/views.py -> replace loan_details:
+
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def loan_details(request, loan_id):
     loan = get_object_or_404(
-        Loan.objects.prefetch_related('guarantors__guarantor', 'committee_approvals__committee_member'),
+        Loan.objects.select_related('borrower', 'edir').prefetch_related(
+            'guarantors__guarantor', 'committee_approvals__committee_member'
+        ),
         id=loan_id
     )
 
+    current_edir_user = EdirUser.objects.filter(
+        user=request.user, edir=loan.edir, status='Active'
+    ).first()
+
+    if not current_edir_user:
+        return Response({'error': 'Unauthorized: Not an active member of this Edir.'}, status=403)
+
+    is_borrower = (loan.borrower_id == current_edir_user.id)
+    is_guarantor = loan.guarantors.filter(guarantor=current_edir_user).exists()
+    is_committee = current_edir_user.is_committee
+
+    # Allow borrower, guarantors, or any committee member of this Edir
+    if not (is_borrower or is_guarantor or is_committee):
+        return Response({'error': 'Unauthorized: You do not have permission to view this loan.'}, status=403)
+
+    fin = loan.get_live_financials()
+
+    payment_requests = TransactionChangeRequest.objects.filter(
+        edir_id=loan.edir_id,
+        new_value__type="LOAN_REPAYMENT",
+        new_value__loan_id=loan.id
+    ).order_by('-created_at')
+
+    payments_data = [
+        {
+            'id': pr.id,
+            'amount': str(pr.new_value.get('amount', 0)),
+            'bank_name': pr.new_value.get('bank_name', ''),
+            'borrower_name': loan.borrower.full_name,
+            'borrower_phone': loan.borrower.phone_number,
+            'status': pr.status,
+            'image': request.build_absolute_uri(pr.image.url) if pr.image else None,
+            'created_at': pr.created_at.strftime('%Y-%m-%d %H:%M'),
+        }
+        for pr in payment_requests
+    ]
+
     return Response({
         'id': loan.id,
-        'edir_id': loan.edir_id,
-        'borrower_id': loan.borrower.id,
+        'borrower_id': loan.borrower_id,
+        'borrower_user_id': loan.borrower.user_id,
         'borrower_name': loan.borrower.full_name,
         'borrower_phone': loan.borrower.phone_number,
-        'principal_amount': str(loan.principal_amount),
-        'interest_amount': str(loan.interest_amount),
-        'total_payable': str(loan.total_payable),
+        'initial_principal': str(fin['initial_principal']),
+        'remaining_principal': str(fin['remaining_principal']),
+        'total_repaid': str(fin['total_repaid']),
+        'total_principal_paid': str(fin['total_principal_paid']),
+        'total_interest_paid': str(fin['total_interest_paid']),
+        'accrued_interest_to_date': str(fin['accrued_interest_to_date']),
+        'total_due_today': str(fin['total_due_today']),
+        'days_elapsed': fin['days_elapsed'],
+        'annual_rate': str(fin['annual_rate']),
         'duration_months': loan.duration_months,
         'status': loan.status,
+        'disbursed_at': loan.disbursed_at.strftime('%Y-%m-%d') if loan.disbursed_at else None,
+        'created_at': loan.created_at.strftime('%Y-%m-%d %H:%M'),
         'guarantors': [
             {
                 'id': g.guarantor.id,
@@ -485,10 +549,11 @@ def loan_details(request, loan_id):
                 'id': c.committee_member.id,
                 'name': c.committee_member.full_name,
                 'status': c.status,
-                'comment': c.comment
+                'comment': c.comment,
             } for c in loan.committee_approvals.all()
-        ]
-    }, status=status.HTTP_200_OK)
+        ],
+        'payments': payments_data
+    }, status=200)
 
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
@@ -661,7 +726,8 @@ def add_guarantor(request, loan_id):
 
     # Calculate new share per guarantor
     total_count = loan.guarantors.count() + 1
-    new_share = loan.total_payable / Decimal(total_count)
+    # new_share = loan.total_payable / Decimal(total_count)
+    new_share = round(loan.principal_amount / Decimal(total_count), 2) 
 
     # Create new guarantor entry
     LoanGuarantor.objects.create(
@@ -1006,22 +1072,51 @@ def my_guarantee_requests(request, edir_id):
         loan__edir_id=edir_id
     ).exclude(loan__status='CANCELLED').select_related('loan__borrower')
 
+    # In loan/views.py -> inside my_guarantee_requests:
+
     for inv in guarantor_invites:
+        loan = inv.loan
+        total_guarantors_count = loan.guarantors.count() or 1
+        accepted_guarantors_count = loan.guarantors.filter(status='ACCEPTED').count() or 1
+
+        # Base Principal Share (e.g. 15,000 / 2 = 7,500 ETB)
+        principal_share = round(loan.principal_amount / Decimal(total_guarantors_count), 2)
+
+        if loan.status == 'COMPLETED':
+            live_liability = Decimal('0.00')
+        elif loan.status in ['ACTIVE', 'APPROVED'] and loan.disbursed_at:
+            # Active & Disbursed: Live remaining balance (reducing balance)
+            live_liability = round(loan.remaining_balance / Decimal(accepted_guarantors_count), 2)
+        else:
+            # ✅ FIX: Before disbursement/committee approval, liability is STRICTLY the principal share (NO interest added!)
+            live_liability = principal_share
+
         combined_requests.append({
             'request_type': 'GUARANTOR',
-            'loan_id': inv.loan.id,
-            'borrower_name': inv.loan.borrower.full_name,
-            'borrower_phone': inv.loan.borrower.phone_number,
-            'guaranteed_amount': str(inv.guaranteed_amount),
-            'total_payable': str(inv.loan.total_payable),
+            'id': loan.id,
+            'loan_id': loan.id,
+            'borrower_name': loan.borrower.full_name,
+            'borrower_phone': loan.borrower.phone_number,
+            'principal_amount': str(loan.principal_amount),
+            'principal_share': str(principal_share),
+            'current_liability': str(live_liability),      # ✅ Exactly 7,500 ETB (no future interest)
+            'guaranteed_amount': str(principal_share),
+            'total_payable': str(loan.total_payable),
+            'loan_status': loan.status,
             'status': inv.status,
-            'created_at': inv.loan.created_at.strftime('%Y-%m-%d %H:%M'),
+            'created_at': loan.created_at.strftime('%Y-%m-%d %H:%M'),
         })
-
-    # 2. Committee Initial Loan Consensus Tasks
+        
+    # 2. Committee Consensus & Disbursement Tasks
     if current_edir_user.is_committee:
+        config = LoanConfig.objects.filter(edir_id=edir_id).first()
+        annual_rate_str = str(config.interest_value if config else 20)
+
         committee_tasks = (
-            LoanCommitteeApproval.objects.filter(committee_member=current_edir_user, loan__edir_id=edir_id)
+            LoanCommitteeApproval.objects.filter(
+                committee_member=current_edir_user,
+                loan__edir_id=edir_id
+            )
             .exclude(loan__status__in=['CANCELLED', 'DRAFT'])
             .select_related('loan__borrower')
             .prefetch_related('loan__guarantors__guarantor')
@@ -1030,18 +1125,25 @@ def my_guarantee_requests(request, edir_id):
         for task in committee_tasks:
             loan = task.loan
             is_disbursement_pending = (loan.status == 'PENDING_DISBURSEMENT')
+
+            # Calculate pure principal share per guarantor (e.g. 25,000 / 2 = 12,500 ETB)
+            total_g_count = loan.guarantors.count() or 1
+            pure_principal_share = round(loan.principal_amount / Decimal(total_g_count), 2)
+
             combined_requests.append({
                 'request_type': 'COMMITTEE',
-                'id': loan.id, 
+                'id': loan.id,
                 'loan_id': loan.id,
+                'borrower_id': loan.borrower.id,
+                'borrower_user_id': loan.borrower.user_id,
                 'borrower_name': loan.borrower.full_name,
                 'borrower_phone': loan.borrower.phone_number,
                 'principal_amount': str(loan.principal_amount),
+                'annual_rate': annual_rate_str,
                 'interest_amount': str(loan.interest_amount),
                 'total_payable': str(loan.total_payable),
                 'duration_months': loan.duration_months,
                 'status': 'PENDING_DISBURSEMENT' if is_disbursement_pending else task.status,
-                # 'status': task.status,
                 'vote_status': task.status,
                 'loan_status': loan.status,
                 'is_self_loan': (loan.borrower.user_id == request.user.id),
@@ -1052,40 +1154,12 @@ def my_guarantee_requests(request, edir_id):
                     {
                         'id': g.guarantor.id,
                         'name': g.guarantor.full_name,
-                        'guaranteed_amount': str(g.guaranteed_amount),
+                        'phone': g.guarantor.phone_number,
+                        'guaranteed_amount': str(pure_principal_share),  # ✅ Sends 12,500 ETB
                         'status': g.status,
                     } for g in loan.guarantors.all()
                 ],
             })
-
-        # # 3. Committee Payment Approvals (Maker-Checker Queue)
-        # payment_requests = (
-        #     TransactionChangeRequest.objects.filter(
-        #         edir_id=edir_id,
-        #         new_value__type="LOAN_REPAYMENT"
-        #     )
-        #     .exclude(maker=current_edir_user)  # Cannot verify own payments
-        #     .select_related('user')
-        #     .order_by('-created_at')
-        # )
-
-        # for pr in payment_requests:
-        #     payload = pr.new_value or {}
-        #     combined_requests.append({
-        #         'request_type': 'PAYMENT_VERIFICATION',
-        #         'payment_request_id': pr.id,
-        #         'loan_id': payload.get('loan_id'),
-        #         'borrower_name': pr.user.full_name if pr.user else 'Member',
-        #         'borrower_phone': pr.user.phone_number if pr.user else '',
-        #         'amount': str(payload.get('amount', 0)),
-        #         'bank_name': payload.get('bank_name', ''),
-        #         'account_number': payload.get('account_number', ''),
-        #         'image': pr.image.url if pr.image else None,
-        #         'status': pr.status,
-        #         'comment': pr.comment,
-        #         'created_at': pr.created_at.strftime('%Y-%m-%d %H:%M'),
-        #     })
-# In loan/views.py -> inside my_guarantee_requests:
 
     # 3. Committee Payment Approvals (Maker-Checker Queue)
     if current_edir_user.is_committee:
@@ -1103,19 +1177,31 @@ def my_guarantee_requests(request, edir_id):
             payload = pr.new_value or {}
             is_self = (pr.maker_id == current_edir_user.id)
 
+            borrower_user = pr.user or pr.maker
+            b_name = borrower_user.full_name if borrower_user else payload.get('borrower_name', 'Member')
+            b_phone = borrower_user.phone_number if borrower_user else payload.get('borrower_phone', '')
+
+            # ✅ Build absolute URL (e.g. http://192.168.x.x:8000/media/images/receipt.jpg)
+            image_url = None
+            if pr.image:
+                try:
+                    image_url = request.build_absolute_uri(pr.image.url)
+                except Exception:
+                    image_url = None
+
             combined_requests.append({
                 'request_type': 'PAYMENT_VERIFICATION',
                 'payment_request_id': pr.id,
                 'loan_id': payload.get('loan_id'),
-                'borrower_name': pr.user.full_name if pr.user else 'Member',
-                'borrower_phone': pr.user.phone_number if pr.user else '',
+                'borrower_name': b_name,
+                'borrower_phone': b_phone,
                 'amount': str(payload.get('amount', 0)),
                 'bank_name': payload.get('bank_name', ''),
                 'account_number': payload.get('account_number', ''),
-                'image': pr.image.url if pr.image else None,
+                'image': image_url,   # ✅ Full absolute URL
                 'status': pr.status,
                 'comment': pr.comment,
-                'is_self_submission': is_self, # Flag to prevent self-approval on frontend
+                'is_self_submission': is_self,
                 'created_at': pr.created_at.strftime('%Y-%m-%d %H:%M'),
             })
     priority_map = {

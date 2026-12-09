@@ -1673,6 +1673,28 @@ def add_edir(request):
             status=status.HTTP_500_INTERNAL_SERVER_ERROR
         )
 
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def search_edir_by_code(request):
+    code = request.GET.get('code', '').strip().upper()
+    if not code:
+        return Response({'error': 'Invitation code is required'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        edir = Edir.objects.get(invitation_code=code, status='Active')
+        
+        # Check if the user is already a member or already requested
+        existing_membership = EdirUser.objects.filter(user=request.user, edir=edir).first()
+        is_member = existing_membership is not None and existing_membership.status in ['Active', 'Pending']
+
+        serializer = EdirSerializer(edir)
+        data = serializer.data
+        data['is_already_member_or_requested'] = is_member
+
+        return Response(data, status=status.HTTP_200_OK)
+    except Edir.DoesNotExist:
+        return Response({'error': 'No active Edir found with this invitation code.'}, status=status.HTTP_404_NOT_FOUND)
+
 # Dashboard
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
