@@ -42,6 +42,63 @@ class LoanConfig(models.Model):
     def __str__(self):
         return f"LoanConfig for Edir {self.edir_id}"
 
+from django.db import models
+from django.conf import settings
+from django.utils import timezone
+
+
+class LoanConfigChangeRequest(models.Model):
+    ACTION_CHOICES = (
+            ("CREATE", "Create"),
+            ("UPDATE", "Update"),
+            ("DISABLE", "Disable"),
+        )
+    STATUS_CHOICES = [
+        ('PENDING', 'Pending'),
+        ('APPROVED', 'Approved'),
+        ('REJECTED', 'Rejected'),
+    ]
+
+    edir = models.ForeignKey(
+        Edir,
+        on_delete=models.CASCADE,
+        related_name='loan_config_change_requests'
+    )
+    action = models.CharField(max_length=10, choices=ACTION_CHOICES)
+    maker = models.ForeignKey(
+        EdirUser,
+        on_delete=models.PROTECT,
+        related_name='loan_config_requests_made'
+    )
+
+    checker = models.ForeignKey(
+        EdirUser,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='loan_config_requests_checked'
+    )
+
+    # Store the complete proposed configuration
+    new_value = models.JSONField()
+    old_value = models.JSONField(null=True, blank=True)
+    status = models.CharField(
+        max_length=15,
+        choices=STATUS_CHOICES,
+        default='PENDING'
+    )
+
+    remarks = models.TextField(null=True, blank=True )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    checked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"Loan Config Request - {self.edir_id} - {self.status}"
+
 class Loan(models.Model):
     STATUS_CHOICES = [
         ('PENDING_GUARANTORS', 'Pending Guarantors'),

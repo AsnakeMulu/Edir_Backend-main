@@ -7,10 +7,44 @@ from rest_framework.response import Response
 from rest_framework import status
 from django.db.models import Q
 from django.db import transaction as db_transaction
-from api.models import EdirUser, TransactionChangeRequest, Transaction, Bank, Deposit, FeeAssignment, Fee
-from .models import LoanConfig, Loan, LoanGuarantor, LoanCommitteeApproval
+from api.models import EdirUser, TransactionChangeRequest, Transaction, Bank, Deposit, FeeAssignment, Fee, Edir
+from .models import LoanConfig, Loan, LoanGuarantor, LoanCommitteeApproval, LoanConfigChangeRequest
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 
+from django.forms.models import model_to_dict
+from django.core.serializers.json import DjangoJSONEncoder
+from django.db.models.fields.files import FieldFile
+from django.db.models import Model
+
+import json
+from django.db import transaction
+
+
+def model_to_json(instance, exclude=None):
+    data = model_to_dict(instance, exclude=exclude or [])
+
+    for field in instance._meta.fields:
+        value = getattr(instance, field.name, None)
+
+        # Handle File/Image fields
+        if isinstance(value, FieldFile):
+            if value and value.name:
+                try:
+                    data[field.name] = value.url
+                except Exception:
+                    data[field.name] = value.name
+            else:
+                data[field.name] = None
+
+        # Handle ForeignKey / Model instances
+        elif isinstance(value, Model):
+            data[field.name] = value.pk
+
+        # Handle datetime safely
+        else:
+            data[field.name] = value
+
+    return json.loads(json.dumps(data, cls=DjangoJSONEncoder))
 
 def get_active_guarantee_count(edir_user_id):
     return LoanGuarantor.objects.filter(
@@ -144,7 +178,260 @@ def loan_config_detail(request, edir_id):
         except Exception as e:
             return Response({'error': str(e)}, status=400)
 
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def create_loan_config_request(request, edir_id):
 
+    is_committee = EdirUser.objects.filter(
+        user=request.user,
+        edir_id=edir_id,
+        is_committee=True,
+        status='Active'
+    ).exists()
+
+    if not is_committee:
+        return Response(
+            {'error': 'Only committee members can submit loan configuration requests.'},
+            status=status.HTTP_403_FORBIDDEN
+        )
+
+    try:
+        edir = Edir.objects.get(id=edir_id)     
+        loan_config = LoanConfig.objects.filter(id=edir_id).first()
+        # Prevent multiple pending requests
+        pending_exists = LoanConfigChangeRequest.objects.filter(
+            edir=edir,
+            status='PENDING'
+        ).exists()
+
+        if pending_exists:
+            return Response(
+                {'error': 'A pending loan configuration request already exists.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        data = request.data
+
+        allowed_fields = [
+            'enabled',
+            'interest_type',
+            'interest_value',
+            'min_amount',
+            'max_amount',
+            'min_guarantors',
+            'max_loans_per_borrower',
+            'max_ongoing_loan_amount_per_borrower',
+            'max_active_guarantees_per_member',
+            'max_guarantee_liability_per_member',
+            'max_duration_months',
+            'requires_all_committee_approval',
+        ]
+
+        new_value = {
+            field: data[field]
+            for field in allowed_fields
+            if field in data
+        }
+
+        required_fields = [
+            'enabled',
+            'interest_type',
+            'interest_value',
+            'min_amount',
+            'max_amount',
+            'min_guarantors',
+            'max_loans_per_borrower',
+            'max_ongoing_loan_amount_per_borrower',
+            'max_active_guarantees_per_member',
+            'max_guarantee_liability_per_member',
+            'max_duration_months',
+            'requires_all_committee_approval',
+        ]
+
+        missing_fields = [
+            field for field in required_fields
+            if field not in new_value
+        ]
+
+        if missing_fields:
+            return Response(
+                {'error': f'Missing fields: {", ".join(missing_fields)}'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if new_value['interest_type'] not in ['FLAT', 'PERCENTAGE']:
+            return Response(
+                {'error': 'Invalid interest type.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if Decimal(str(new_value['min_amount'])) > Decimal(str(new_value['max_amount'])):
+            return Response(
+                {'error': 'Minimum loan amount cannot exceed maximum loan amount.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # with transaction.atomic():
+
+        #     # Recheck inside transaction to reduce duplicate submissions
+        #     if LoanConfigChangeRequest.objects.filter(
+        #         edir=edir,
+        #         status='PENDING'
+        #     ).exists():
+        #         return Response(
+        #             {'error': 'A pending request already exists.'},
+        #             status=status.HTTP_400_BAD_REQUEST
+        #         )
+        maker = EdirUser.objects.filter(
+                    user=request.user,
+                    edir=edir,
+                    status="Active"
+                ).only("id").first()
+        change_request = LoanConfigChangeRequest.objects.create(
+            edir=edir,
+            maker=maker,
+            action="UPDATE",
+            old_value= model_to_json(loan_config), 
+            new_value=new_value,
+            status='PENDING'
+        )
+
+        return Response({
+            'message': 'Loan configuration request submitted successfully.',
+            'request_id': change_request.id,
+            'status': change_request.status
+        }, status=status.HTTP_201_CREATED)
+
+    except Edir.DoesNotExist:
+        return Response(
+            {'error': 'Edir not found.'},
+            status=status.HTTP_404_NOT_FOUND
+        )
+
+    except Exception as e:
+        return Response(
+            {'error': str(e)},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def review_loan_config_request(request, request_id):
+
+    action = request.data.get('action')
+    remarks = request.data.get('remarks', '')
+
+    if action not in ['APPROVE', 'REJECT']:
+        return Response(
+            {'error': 'Invalid action.'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    try:
+        with transaction.atomic():
+
+            change_request = (
+                LoanConfigChangeRequest.objects
+                .select_for_update()
+                .select_related('edir', 'maker')
+                .get(id=request_id)
+            )
+
+            # Only committee members can review
+            is_committee = EdirUser.objects.filter(
+                user=request.user,
+                edir=change_request.edir,
+                is_committee=True,
+                status='Active'
+            ).exists()
+
+            if not is_committee:
+                return Response(
+                    {'error': 'Only committee members can review this request.'},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+
+            # Maker cannot approve or reject own request
+            if change_request.maker_id == request.user.id:
+                return Response(
+                    {'error': 'You cannot review your own request.'},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+
+            if change_request.status != 'PENDING':
+                return Response(
+                    {'error': 'This request has already been reviewed.'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            if action == 'APPROVE':
+
+                config, _ = LoanConfig.objects.get_or_create(
+                    edir=change_request.edir
+                )
+
+                new_value = change_request.new_value
+
+                config.enabled = new_value['enabled']
+                config.interest_type = new_value['interest_type']
+                config.interest_value = Decimal(str(new_value['interest_value']))
+                config.min_amount = Decimal(str(new_value['min_amount']))
+                config.max_amount = Decimal(str(new_value['max_amount']))
+                config.min_guarantors = int(new_value['min_guarantors'])
+
+                config.max_loans_per_borrower = int(
+                    new_value['max_loans_per_borrower']
+                )
+
+                config.max_ongoing_loan_amount_per_borrower = Decimal(
+                    str(new_value['max_ongoing_loan_amount_per_borrower'])
+                )
+
+                config.max_active_guarantees_per_member = int(
+                    new_value['max_active_guarantees_per_member']
+                )
+
+                config.max_guarantee_liability_per_member = Decimal(
+                    str(new_value['max_guarantee_liability_per_member'])
+                )
+
+                config.max_duration_months = int(
+                    new_value['max_duration_months']
+                )
+
+                config.requires_all_committee_approval = (
+                    new_value['requires_all_committee_approval']
+                )
+
+                config.save()
+                change_request.status = 'APPROVED'
+
+            else:
+                change_request.status = 'REJECTED'
+
+            change_request.checker = request.user
+            change_request.remarks = remarks
+            change_request.checked_at = timezone.now()
+
+            change_request.save()
+
+        return Response({
+            'message': f'Loan configuration request {action.lower()}d successfully.',
+            'status': change_request.status
+        }, status=status.HTTP_200_OK)
+
+    except LoanConfigChangeRequest.DoesNotExist:
+        return Response(
+            {'error': 'Loan configuration request not found.'},
+            status=status.HTTP_404_NOT_FOUND
+        )
+
+    except Exception as e:
+        return Response(
+            {'error': str(e)},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+    
 # ==========================================
 # 2. LOAN APPLICATION REQUEST (STAGE 1)
 # ==========================================

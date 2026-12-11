@@ -8,8 +8,8 @@ from django.contrib.auth.hashers import make_password
 from django.shortcuts import get_object_or_404
 from django.http import JsonResponse
 from rest_framework.decorators import api_view, permission_classes, authentication_classes, parser_classes
-
-from loans.models import LoanConfig
+from loans.models import LoanConfig, LoanConfigChangeRequest
+# from loans.models import LoanConfig
 from .serializers import EdirUserDetailSerializer, ExpenseChangeRequestSerializer, FeeChangeRequestSerializer, FamilyWithUserSerializer, EdirSerializer, IncomeDetailSerializer, PaymentChangeRequestSerializer, PaymentHistorySerializer, PaymentSerializer, PenaltyConfigurationChangeRequestSerializer, TransactionSerializer, EdirSerializer, FeeSerializer, ChangePasswordSerializer, BankChangeRequestSerializer, EdirUserChangeRequestSerializer, UndepositedTransactionSerializer
 from .serializers import BankWithEdirSerializer, EdirDetailSerializer, EdirSerializer, HelpSerializer, EventSerializer, FeeDetailSerializer, FeeAssignmentSerializer, EdirChangeRequestSerializer, ExpenseChangeRequestSerializer, ExpenseDetailSerializer, FamilyChangeRequestSerializer, SimpleDepositSerializer, EdirDetailOnDashboardSerializer, SimpleEdirUserSerializer, NotificationSerializer, EdirJoinRequestSerializer, PenaltyConfigurationSerializer
 from rest_framework.permissions import IsAuthenticated, AllowAny
@@ -514,7 +514,7 @@ def approve_member (request, id):
         address = data.get('address')
         is_committee = data.get('is_committee', False)
         
-        if change.action == "CREATE":
+        if change.action == "CREATE" or change.action == "JOIN":
             is_user_exist = User.objects.filter(phone_number=phone_number).exists()
             if not is_user_exist:
                 user = User.objects.create(
@@ -1863,28 +1863,70 @@ def get_requested_edirs(request):
 def join_edir(request, edir_id):
     try:
         edir = Edir.objects.get(id=edir_id)
-        # user = User.objects.get(id =request.user.id)
-        edir_user = EdirUser.objects.filter(user=request.user).last()
+
+        edir_user = EdirUser.objects.filter(
+            user=request.user
+        ).last()
+
+        if not edir_user:
+            return Response(
+                {'error': 'Edir user profile not found'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        # Check for an existing pending join request
+        pending_request = EdirUserChangeRequest.objects.filter(
+            phone_number=edir_user.phone_number,
+            edir=edir,
+            action="JOIN",
+            status="PENDING"
+        ).exists()
+
+        if pending_request:
+            return Response(
+                {
+                    'message': 'You already have a pending join request for this Edir.'
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # Create a new join request
         EdirUserChangeRequest.objects.create(
             phone_number=edir_user.phone_number,
             edir=edir,
-            action="JOIN", 
-            new_value=model_to_json(edir_user, exclude=["updated_date"]),
-            # maker=maker,
+            action="JOIN",
+            edir_user=edir_user,
+            maker=edir_user,
+            new_value=model_to_json(
+                edir_user,
+                exclude=["updated_date"]
+            ),
             status="PENDING",
         )
-        return Response({'message': 'Edir join request submitted successfully'}, status=status.HTTP_201_CREATED)
+
+        return Response(
+            {'message': 'Edir join request submitted successfully'},
+            status=status.HTTP_201_CREATED
+        )
+
     except Edir.DoesNotExist:
-        return Response({'error': 'Edir not found'}, status=status.HTTP_404_NOT_FOUND)
+        return Response(
+            {'error': 'Edir not found'},
+            status=status.HTTP_404_NOT_FOUND
+        )
+
     except Exception as e:
         audit_log(
             action="JOIN_EDIR_REQUEST",
             request=request,
             status="FAILED",
-            extra_data={"edir_id": edir.id,
-                        "user_id": request.user.id,
-                        "error": str(e)}
+            extra_data={
+                "edir_id": edir_id,
+                "user_id": request.user.id,
+                "error": str(e)
+            }
         )
+
         return Response(
             {'error': 'Internal server error'},
             status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -2075,11 +2117,61 @@ def edir_detail(request, edir_id):
 
         penaltyRequest = PenaltyConfigurationChangeRequest.objects.filter(edir=edir, status="PENDING")
         penaltyRequestSerializer = PenaltyConfigurationChangeRequestSerializer(penaltyRequest, many=True)
+
+                # Approved Loan Configuration
+        loan_config = LoanConfig.objects.filter(edir=edir).first()
+
+        loan_config_data = None
+
+        if loan_config:
+            loan_config_data = {
+                'id': loan_config.id,
+                'edir': loan_config.edir_id,
+                'enabled': loan_config.enabled,
+                'interest_type': loan_config.interest_type,
+                'interest_value': str(loan_config.interest_value),
+                'min_amount': str(loan_config.min_amount),
+                'max_amount': str(loan_config.max_amount),
+                'min_guarantors': loan_config.min_guarantors,
+                'max_loans_per_borrower': loan_config.max_loans_per_borrower,
+                'max_ongoing_loan_amount_per_borrower': str(
+                    loan_config.max_ongoing_loan_amount_per_borrower
+                ),
+                'max_active_guarantees_per_member':
+                    loan_config.max_active_guarantees_per_member,
+                'max_guarantee_liability_per_member': str(
+                    loan_config.max_guarantee_liability_per_member
+                ),
+                'max_duration_months': loan_config.max_duration_months,
+                'requires_all_committee_approval':
+                    loan_config.requires_all_committee_approval,
+            }
+
+        # Pending Loan Configuration Requests
+        loan_config_requests = LoanConfigChangeRequest.objects.filter(
+            edir=edir,
+            status='PENDING'
+        ).select_related('maker').order_by('-created_at')
+
+        loan_config_requests_data = [
+            {
+                'id': item.id,
+                'maker': item.maker.full_name or item.maker.phone_number,
+                'maker_id': item.maker_id,
+                'new_value': item.new_value,
+                'status': item.status,
+                'created_at': item.created_at,
+            }
+            for item in loan_config_requests
+        ]
         return Response({"edir": edirSerializer.data, 
                          "banks": bankSerializer.data, 
                          "change_requests": changeRequestSerializer.data, 
                          "bank_change_requests": bankRequestSerializer.data,
-                         "penalty_requests": penaltyRequestSerializer.data})
+                         "penalty_requests": penaltyRequestSerializer.data,
+                         
+                         "loan_config": loan_config_data,
+                         "loan_config_requests": loan_config_requests_data,})
     except Edir.DoesNotExist:
         return Response({"error": "Edir is not found."},status=status.HTTP_404_NOT_FOUND)
     except Exception as e:
