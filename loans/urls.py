@@ -41,4 +41,7 @@ urlpatterns = [
         views.review_loan_config_request,
         name='review-loan-config-request'
     ),
+    path('<int:loan_id>/request-disbursement/', views.submit_disbursement_request, name='submit-disbursement-request'),
+path('disbursement-request/<int:request_id>/approve/', views.approve_disbursement, name='approve-disbursement'),
+path('disbursement-request/<int:request_id>/reject/', views.reject_disbursement, name='reject-disbursement'),
 ]

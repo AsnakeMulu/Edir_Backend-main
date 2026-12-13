@@ -317,11 +317,11 @@ def create_loan_config_request(request, edir_id):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def review_loan_config_request(request, request_id):
-
+    
     action = request.data.get('action')
     remarks = request.data.get('remarks', '')
 
-    if action not in ['APPROVE', 'REJECT']:
+    if action not in ['APPROVE', 'REJECT', 'CANCEL']:
         return Response(
             {'error': 'Invalid action.'},
             status=status.HTTP_400_BAD_REQUEST
@@ -350,7 +350,11 @@ def review_loan_config_request(request, request_id):
                     {'error': 'Only committee members can review this request.'},
                     status=status.HTTP_403_FORBIDDEN
                 )
-
+            checker = EdirUser.objects.filter(
+                        user=request.user,
+                        edir=change_request.edir,
+                        status="Active"
+                    ).only("id").first()
             # Maker cannot approve or reject own request
             if change_request.maker_id == request.user.id:
                 return Response(
@@ -405,11 +409,20 @@ def review_loan_config_request(request, request_id):
 
                 config.save()
                 change_request.status = 'APPROVED'
+            if action == "CANCEL":
 
+                if change_request.maker_id != checker.id:
+                    return Response(
+                        {"error": "Only the maker can cancel this request."},
+                        status=403
+                    )
+
+                change_request.status = "CANCELLED"
+                # change.save()
             else:
                 change_request.status = 'REJECTED'
 
-            change_request.checker = request.user
+            change_request.checker = checker
             change_request.remarks = remarks
             change_request.checked_at = timezone.now()
 
@@ -1449,26 +1462,29 @@ def my_guarantee_requests(request, edir_id):
             })
 
     # 3. Committee Payment Approvals (Maker-Checker Queue)
+    # In loan/views.py -> inside my_guarantee_requests:
+
+    # 3. Committee Verification Queue (Repayments & Disbursements)
     if current_edir_user.is_committee:
-        payment_requests = (
+        verification_requests = (
             TransactionChangeRequest.objects.filter(
                 edir_id=edir_id,
-                new_value__type="LOAN_REPAYMENT"
+                new_value__type__in=["LOAN_REPAYMENT", "LOAN_DISBURSEMENT"]  # ✅ Fetch BOTH types
             )
-            # Removed the .exclude(maker=current_edir_user) so committee can view their own submissions too!
             .select_related('user', 'maker')
             .order_by('-created_at')
         )
 
-        for pr in payment_requests:
+        for pr in verification_requests:
             payload = pr.new_value or {}
+            req_type_code = payload.get("type", "LOAN_REPAYMENT")
             is_self = (pr.maker_id == current_edir_user.id)
 
             borrower_user = pr.user or pr.maker
             b_name = borrower_user.full_name if borrower_user else payload.get('borrower_name', 'Member')
             b_phone = borrower_user.phone_number if borrower_user else payload.get('borrower_phone', '')
+            maker_name = pr.maker.full_name if pr.maker else 'Committee Member'
 
-            # ✅ Build absolute URL (e.g. http://192.168.x.x:8000/media/images/receipt.jpg)
             image_url = None
             if pr.image:
                 try:
@@ -1477,21 +1493,23 @@ def my_guarantee_requests(request, edir_id):
                     image_url = None
 
             combined_requests.append({
-                'request_type': 'PAYMENT_VERIFICATION',
+                'request_type': 'TRANSACTION_VERIFICATION', # Unified verification queue
+                'type': req_type_code,                       # 'LOAN_DISBURSEMENT' or 'LOAN_REPAYMENT'
                 'payment_request_id': pr.id,
                 'loan_id': payload.get('loan_id'),
                 'borrower_name': b_name,
                 'borrower_phone': b_phone,
+                'maker_name': maker_name,
                 'amount': str(payload.get('amount', 0)),
                 'bank_name': payload.get('bank_name', ''),
                 'account_number': payload.get('account_number', ''),
-                'image': image_url,   # ✅ Full absolute URL
+                'image': image_url,
                 'status': pr.status,
                 'comment': pr.comment,
                 'is_self_submission': is_self,
                 'created_at': pr.created_at.strftime('%Y-%m-%d %H:%M'),
             })
-    priority_map = {
+        priority_map = {
         'PENDING': 0,
         'PENDING_DISBURSEMENT': 0,
         'ACCEPTED': 1,
@@ -1502,6 +1520,7 @@ def my_guarantee_requests(request, edir_id):
     }
     combined_requests.sort(key=lambda item: priority_map.get(item.get('status'), 99))
     return Response(combined_requests, status=status.HTTP_200_OK)
+
 
 # ==========================================
 # 2. CONFIRM & DISBURSE LOAN (EXECUTES Fee.objects.create)
@@ -1562,8 +1581,267 @@ def disburse_loan(request, loan_id):
         loan.last_interest_date = timezone.now()
         loan.save()
 
+        
+        # 1. Deposit
+        deposit = Deposit.objects.create(
+            transaction_type="PAYMENT",
+            payment_method="TRANSFER",
+            bank=bank,
+            maker=change_request.maker,
+            # checker=checker_edir_user,
+            image=change_request.image,
+            payment_status="Paid"
+        )
+
+        # 2. Bank Balance
+        # bank.amount += int(payment_amount)
+        # bank.save()
+
+        # 3. Transaction
+        trx = Transaction.objects.create(
+            edir=loan.edir,
+            transaction_type="PAYMENT",
+            amount=int(payment_amount),
+            payment_method="TRANSFER",
+            deposit=deposit,
+            user=change_request.user,
+            payment_status="Paid"
+        )
+
+        # 4. Finalize Change Request
+        # change_request.status = "APPROVED"
+        # change_request.checker = checker_edir_user
+        # change_request.trx = trx
+        # change_request.approved_at = timezone.now()
+        # change_request.save()
+
+        # 5. Link FeeAssignment
+        if loan.fee:
+            FeeAssignment.objects.create(
+                fee=loan.fee,
+                user=loan.borrower,
+                transaction=trx
+            )
+
     return Response({
         'message': f'Loan #{loan.id} successfully disbursed. Expense record #{expense.id} created.',
         'fee_id': expense.id,
         'status': loan.status
     }, status=status.HTTP_201_CREATED)
+
+
+# ============================================================================
+# 1. MAKER: SUBMIT DISBURSEMENT REQUEST (Selects Bank & Attaches Screenshot)
+# ============================================================================
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+@parser_classes([MultiPartParser, FormParser, JSONParser])
+def submit_disbursement_request(request, loan_id):
+    loan = get_object_or_404(Loan, id=loan_id)
+
+    # 1. Committee permission check for Maker
+    maker_user = EdirUser.objects.filter(
+        user=request.user, 
+        edir=loan.edir, 
+        is_committee=True, 
+        status='Active'
+    ).first()
+
+    if not maker_user:
+        return Response({'error': 'Unauthorized: Only committee members can initiate disbursements.'}, status=403)
+
+    # 2. Cannot disburse own loan
+    if maker_user.id == loan.borrower_id or loan.borrower.user_id == request.user.id:
+        return Response({'error': 'Maker-Checker violation: You cannot disburse your own loan.'}, status=400)
+
+    if loan.status != 'PENDING_DISBURSEMENT':
+        return Response({'error': f'Cannot disburse a loan in {loan.status} status.'}, status=400)
+
+    bank_id = request.data.get('bank_id')
+    image_file = request.FILES.get('image', None)
+    payment_date = request.data.get('payment_date', timezone.now().date())
+    name = request.data.get('name', f"Loan #{loan.id} - {loan.borrower.full_name}")
+    reason = request.data.get('reason', f"Loan Disbursement for {loan.borrower.full_name}")
+
+    if not bank_id:
+        return Response({'error': 'Please select the bank account used for disbursement.'}, status=400)
+
+    if not image_file:
+        return Response({'error': 'Please attach transfer/payment screenshot proof.'}, status=400)
+
+    bank = get_object_or_404(Bank, id=bank_id, edir=loan.edir, status='Active')
+
+    # Check if a pending disbursement request already exists
+    existing_request = TransactionChangeRequest.objects.filter(
+        edir=loan.edir,
+        new_value__type="LOAN_DISBURSEMENT",
+        new_value__loan_id=loan.id,
+        status="PENDING"
+    ).exists()
+
+    if existing_request:
+        return Response({'error': 'A disbursement request for this loan is already pending verification.'}, status=400)
+
+    # Create Maker-Checker Request
+    change_request = TransactionChangeRequest.objects.create(
+        edir=loan.edir,
+        user=loan.borrower,
+        maker=maker_user,
+        action="CREATE",
+        status="PENDING",
+        image=image_file,
+        new_value={
+            "type": "LOAN_DISBURSEMENT",
+            "loan_id": loan.id,
+            "bank_id": bank.id,
+            "bank_name": bank.bank_name,
+            "account_number": bank.account_number,
+            "amount": float(loan.principal_amount),
+            "payment_date": str(payment_date),
+            "name": name,
+            "reason": reason,
+        }
+    )
+
+    return Response({
+        'message': f'Disbursement request for Loan #{loan.id} submitted. Awaiting verification by another committee member.',
+        'request_id': change_request.id
+    }, status=status.HTTP_201_CREATED)
+
+
+# ============================================================================
+# 2. CHECKER: VERIFY & APPROVE DISBURSEMENT (Executes Fee, Deposit & FeeAssignment)
+# ============================================================================
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def approve_disbursement(request, request_id):
+    change_request = get_object_or_404(TransactionChangeRequest, id=request_id)
+
+    if change_request.status != "PENDING":
+        return Response({'error': f'Request already {change_request.status}.'}, status=400)
+
+    payload = change_request.new_value or {}
+    if payload.get("type") != "LOAN_DISBURSEMENT":
+        return Response({'error': 'Not a loan disbursement request.'}, status=400)
+
+    # 1. Committee verification for Checker
+    checker_user = EdirUser.objects.filter(
+        user=request.user, 
+        edir=change_request.edir, 
+        is_committee=True, 
+        status='Active'
+    ).first()
+
+    if not checker_user:
+        return Response({'error': 'Unauthorized: Only committee members can verify disbursements.'}, status=403)
+
+    # 2. Checker CANNOT be the Maker (Maker != Checker)
+    if checker_user.id == change_request.maker_id:
+        return Response({'error': 'Maker-Checker violation: The creator of this disbursement request cannot verify it.'}, status=400)
+
+    loan = get_object_or_404(Loan, id=payload.get("loan_id"))
+    bank = get_object_or_404(Bank, id=payload.get("bank_id"))
+
+    # 3. Checker CANNOT be the Borrower
+    if checker_user.id == loan.borrower_id or loan.borrower.user_id == request.user.id:
+        return Response({'error': 'Maker-Checker violation: You cannot verify your own loan disbursement.'}, status=400)
+
+    disbursement_amount = Decimal(str(payload.get("amount", loan.principal_amount)))
+    payment_date = payload.get("payment_date", timezone.now().date())
+    name = payload.get("name", f"Loan #{loan.id} - {loan.borrower.full_name}")
+    reason = payload.get("reason", f"Loan Disbursement for {loan.borrower.full_name}")
+
+    with db_transaction.atomic():
+        # A. Execute Fee.objects.create (Expense)
+        expense = Fee.objects.create(
+            edir=loan.edir,
+            category="Loan",
+            supported_member=loan.borrower,
+            payment_date=payment_date,
+            name=name,
+            reason=reason,
+            amount=disbursement_amount,
+            status="Active",
+            fee_type="Expense",
+        )
+
+        # B. Execute Deposit.objects.create (Withdrawal from Edir Bank)
+        deposit = Deposit.objects.create(
+            transaction_type="WITHDRAW",
+            payment_method="TRANSFER",
+            bank=bank,
+            maker=change_request.maker,
+            checker=checker_user,
+            image=change_request.image,
+            payment_status="Paid"
+        )
+
+        # C. Deduct Bank Balance
+        bank.amount -= int(disbursement_amount)
+        bank.save()
+
+        # D. Execute Transaction.objects.create
+        trx = Transaction.objects.create(
+            edir=loan.edir,
+            transaction_type="WITHDRAW",
+            amount=int(disbursement_amount),
+            payment_method="TRANSFER",
+            deposit=deposit,
+            user=loan.borrower,
+            payment_status="Paid"
+        )
+
+        # E. Finalize Change Request
+        change_request.status = "APPROVED"
+        change_request.checker = checker_user
+        change_request.trx = trx
+        change_request.approved_at = timezone.now()
+        change_request.comment = request.data.get('comment', 'Disbursement verified & approved.')
+        change_request.save()
+
+        # F. Update Loan Record: Activate and start interest clock
+        loan.fee = expense
+        loan.status = 'ACTIVE'
+        loan.disbursed_at = timezone.now()
+        loan.last_interest_date = timezone.now()
+        loan.save()
+
+        # G. Execute FeeAssignment.objects.create
+        FeeAssignment.objects.create(
+            fee=expense,
+            user=loan.borrower,
+            transaction=trx
+        )
+
+    return Response({
+        'message': f'Disbursement verified successfully. Loan #{loan.id} is now ACTIVE.',
+        'fee_id': expense.id,
+        'transaction_id': trx.id
+    }, status=status.HTTP_200_OK)
+
+
+# ============================================================================
+# 3. CHECKER: REJECT DISBURSEMENT REQUEST
+# ============================================================================
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def reject_disbursement(request, request_id):
+    change_request = get_object_or_404(TransactionChangeRequest, id=request_id)
+
+    if change_request.status != "PENDING":
+        return Response({'error': f'Request already {change_request.status}.'}, status=400)
+
+    checker_user = EdirUser.objects.filter(
+        user=request.user, edir=change_request.edir, is_committee=True, status='Active'
+    ).first()
+
+    if not checker_user or checker_user.id == change_request.maker_id:
+        return Response({'error': 'Unauthorized or Maker-Checker violation.'}, status=403)
+
+    change_request.status = "REJECTED"
+    change_request.checker = checker_user
+    change_request.approved_at = timezone.now()
+    change_request.comment = request.data.get('comment', 'Disbursement screenshot rejected.')
+    change_request.save()
+
+    return Response({'message': 'Disbursement request rejected.'}, status=status.HTTP_200_OK)

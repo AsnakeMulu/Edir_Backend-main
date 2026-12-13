@@ -1863,7 +1863,6 @@ def get_requested_edirs(request):
 def join_edir(request, edir_id):
     try:
         edir = Edir.objects.get(id=edir_id)
-
         edir_user = EdirUser.objects.filter(
             user=request.user
         ).last()
@@ -1873,12 +1872,13 @@ def join_edir(request, edir_id):
                 {'error': 'Edir user profile not found'},
                 status=status.HTTP_404_NOT_FOUND
             )
-
+        if EdirUser.objects.filter(user=request.user, edir=edir, status='Active').exists():
+            return Response({'error': 'You are already an active member of this Edir.'}, status=status.HTTP_400_BAD_REQUEST)
         # Check for an existing pending join request
         pending_request = EdirUserChangeRequest.objects.filter(
             phone_number=edir_user.phone_number,
             edir=edir,
-            action="JOIN",
+            # action="JOIN",
             status="PENDING"
         ).exists()
 
@@ -2118,7 +2118,7 @@ def edir_detail(request, edir_id):
         penaltyRequest = PenaltyConfigurationChangeRequest.objects.filter(edir=edir, status="PENDING")
         penaltyRequestSerializer = PenaltyConfigurationChangeRequestSerializer(penaltyRequest, many=True)
 
-                # Approved Loan Configuration
+        # Approved Loan Configuration
         loan_config = LoanConfig.objects.filter(edir=edir).first()
 
         loan_config_data = None

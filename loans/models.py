@@ -57,6 +57,7 @@ class LoanConfigChangeRequest(models.Model):
         ('PENDING', 'Pending'),
         ('APPROVED', 'Approved'),
         ('REJECTED', 'Rejected'),
+        ("CANCELLED", "Cancelled"),
     ]
 
     edir = models.ForeignKey(
