@@ -8,8 +8,8 @@ from django.contrib.auth.hashers import make_password
 from django.shortcuts import get_object_or_404
 from django.http import JsonResponse
 from rest_framework.decorators import api_view, permission_classes, authentication_classes, parser_classes
-from loans.models import LoanConfig, LoanConfigChangeRequest
-# from loans.models import LoanConfig
+from loans.models import LoanConfig, LoanConfigChangeRequest, Loan, LoanGuarantor
+
 from .serializers import EdirUserDetailSerializer, ExpenseChangeRequestSerializer, FeeChangeRequestSerializer, FamilyWithUserSerializer, EdirSerializer, IncomeDetailSerializer, PaymentChangeRequestSerializer, PaymentHistorySerializer, PaymentSerializer, PenaltyConfigurationChangeRequestSerializer, TransactionSerializer, EdirSerializer, FeeSerializer, ChangePasswordSerializer, BankChangeRequestSerializer, EdirUserChangeRequestSerializer, UndepositedTransactionSerializer
 from .serializers import BankWithEdirSerializer, EdirDetailSerializer, EdirSerializer, HelpSerializer, EventSerializer, FeeDetailSerializer, FeeAssignmentSerializer, EdirChangeRequestSerializer, ExpenseChangeRequestSerializer, ExpenseDetailSerializer, FamilyChangeRequestSerializer, SimpleDepositSerializer, EdirDetailOnDashboardSerializer, SimpleEdirUserSerializer, NotificationSerializer, EdirJoinRequestSerializer, PenaltyConfigurationSerializer
 from rest_framework.permissions import IsAuthenticated, AllowAny
@@ -5840,7 +5840,6 @@ def disable_payment(request, ref):
         )
         return Response({'error': 'Internal server error'},status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-
 @api_view(["PUT"])
 @permission_classes([IsAuthenticated])
 def approve_payments(request, id):
@@ -5848,26 +5847,45 @@ def approve_payments(request, id):
     try:
         change = TransactionChangeRequest.objects.get(id=id)
         prev_trx = change.prev_trx
-        new = change.new_value
-        old_value = change.old_value
+        new = change.new_value or {}
+        old_value = change.old_value or {}
         edir = change.edir
+
         checker = EdirUser.objects.filter(
             user=request.user,
             edir=edir,
             status="Active"
-        ).only("id").first()
+        ).first()
+
+        if not checker:
+            return Response(
+                {"error": "Unauthorized: Checker must be an active member of this Edir"},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
         if change.status != "PENDING":
             return Response(
                 {"error": "Already processed"},
                 status=status.HTTP_400_BAD_REQUEST
             )
-    
+
+        # Maker-Checker safety check
+        if change.maker and checker.id == change.maker.id:
+            return Response(
+                {"error": "Maker-checker violation: You cannot approve your own request."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        # Check if this transaction is a loan repayment
+        is_loan_repayment = new.get("type") == "LOAN_REPAYMENT"
+
         if change.action == "DISABLE": 
-            bank_id = old_value.get("bank")
-            total_amount = int(old_value.get("total_amount"))
+            bank_id = old_value.get("bank") or old_value.get("bank_id")
+            total_amount = Decimal(str(old_value.get("total_amount", "0")))
             method = old_value.get("method")
             image = change.image
             old_fees_data = old_value.get("fees", "[]")
+
             if isinstance(old_fees_data, str):
                 old_fee_ids = json.loads(old_fees_data)
             else:
@@ -5875,36 +5893,42 @@ def approve_payments(request, id):
 
             # 1. remove transaction data from fee assignments
             for fee_id in old_fee_ids:
-                fee_assign = FeeAssignment.objects.get(id=fee_id.get("assignment_id"), user = change.user)
-                fee_assign.updated_date = timezone.now()
-                fee_assign.transaction = None
-                fee_assign.save() 
+                fee_assign = FeeAssignment.objects.filter(
+                    id=fee_id.get("assignment_id"), user=change.user
+                ).first()
+                if fee_assign:
+                    fee_assign.updated_date = timezone.now()
+                    fee_assign.transaction = None
+                    fee_assign.save()
+
             # 2. mark transaction as disabled
             if prev_trx:
                 prev_trx.payment_status = "Disabled"
                 prev_trx.updated_at = timezone.now()
                 prev_trx.save()
+
             # 3. mark deposit as reversed if payment method was transfer
             if prev_trx and prev_trx.deposit and method == "TRANSFER":
                 deposit = prev_trx.deposit 
                 deposit.payment_status = "Disabled"
                 deposit.updated_at = timezone.now()
                 deposit.save()
+
             # 4. update bank amount
             if bank_id:
-                bank = Bank.objects.get(id=bank_id)
-                bank.amount = bank.amount - prev_trx.amount if prev_trx else bank.amount
-                bank.updated_at = timezone.now()
-                bank.save()
-        else:
+                bank = Bank.objects.filter(id=bank_id).first()
+                if bank:
+                    bank.amount = bank.amount - prev_trx.amount if prev_trx else bank.amount
+                    bank.updated_at = timezone.now()
+                    bank.save()
+
+        else:  # CREATE or UPDATE
             deposit = None
             fees_data = new.get("fees", "[]")
-            bank_id = new.get("bank")
-            # total_amount = int(new.get("total_amount"))
+            bank_id = new.get("bank") or new.get("bank_id")
             total_amount = Decimal(str(new.get("total_amount", "0")))
-            method = new.get("method")
+            method = new.get("method", "TRANSFER")
             image = change.image
-            # user_id = new.get("userId")
 
             if isinstance(fees_data, str):
                 fee_ids = json.loads(fees_data)
@@ -5914,6 +5938,7 @@ def approve_payments(request, id):
             bank = None
             if bank_id and str(bank_id).isdigit():
                 bank = Bank.objects.filter(id=int(bank_id)).first()
+
             # 1. create deposit if method is transfer
             if bank and method == "TRANSFER":
                 deposit = Deposit.objects.create(
@@ -5923,19 +5948,22 @@ def approve_payments(request, id):
                     image=image,
                     maker=change.maker,
                     checker=checker,
+                    payment_status="Paid"
                 )
+
             # reuse deposit if method is cash and previous trx has deposit
             if prev_trx and method == "CASH":
                 deposit = prev_trx.deposit if prev_trx else None
+
             # 2. create transaction
             trx = Transaction.objects.create(
                 transaction_type="PAYMENT",
-                amount=total_amount,
+                amount=int(total_amount),
                 payment_method=method,
                 edir=edir,
                 user=change.user,
                 payment_status="PAID",
-                deposit = deposit if deposit else None
+                deposit=deposit if deposit else None
             )
 
             if change.action == "UPDATE":    
@@ -5944,69 +5972,17 @@ def approve_payments(request, id):
                     old_fee_ids = json.loads(old_fees_data)
                 else:
                     old_fee_ids = old_fees_data
-                # 3. remove transaction data from old fee assignments
+
                 for fee_id in old_fee_ids:
-                    fee_assign = FeeAssignment.objects.get(id=fee_id.get("assignment_id"))
-                    fee_assign.updated_date = timezone.now()
-                    fee_assign.transaction = None
-                    fee_assign.save() 
-                # 4. add transaction data to new fee assignments
+                    fee_assign = FeeAssignment.objects.filter(id=fee_id.get("assignment_id")).first()
+                    if fee_assign:
+                        fee_assign.updated_date = timezone.now()
+                        fee_assign.transaction = None
+                        fee_assign.save()
+
                 for fee_id in fee_ids:
                     penalty_amount = Decimal(str(fee_id.get("penalty", "0")))
-                    total_amount = Decimal(str(fee_id.get("total_amount", "0")))
-                    fee_assign = FeeAssignment.objects.get(id=fee_id.get("assignment_id"))
-                    fee_assign.updated_date = timezone.now()
-                    fee_assign.transaction = trx
-                    fee_assign.save() 
-
-                    FeePenalty.objects.update_or_create(
-                        fee_assignment=fee_assign,
-                        defaults={
-                            "calculation_type": (
-                                edir.penalty_configuration.calculation_type
-                                if edir.penalty_configuration
-                                else ""
-                            ),
-                            "base_amount": Decimal(str(fee_id.get("amount", "0"))),
-                            # "penalty_rate": (
-                            #     edir.penalty_configuration.penalty_rate
-                            #     if edir.penalty_configuration
-                            #     else None
-                            # ),
-                            "penalty_amount": penalty_amount,
-                            "days_late": fee_id.get("days_late",0),
-                            "penalty_days": fee_id.get("penalty_days",0),
-                            "increment_count": fee_id.get("increment_count",0),
-                        })
-                # 5. mark previous transaction as reversed
-                if prev_trx:
-                    prev_trx.payment_status = "REVERSED"
-                    prev_trx.updated_at = timezone.now()
-                    prev_trx.save()
-                # 6. mark previous deposit as reversed if payment method was transfer
-                if prev_trx and prev_trx.deposit and method == "TRANSFER":
-                    deposit = prev_trx.deposit 
-                    deposit.payment_status = "REVERSED"
-                    deposit.updated_at = timezone.now()
-                    deposit.save()
-                    
-                # 7. update bank amount
-                if bank:
-                    bank.amount = bank.amount - prev_trx.amount + total_amount if prev_trx else bank.amount + total_amount
-                    bank.updated_at = timezone.now()
-                    bank.save()
-                change.trx= trx
-            elif change.action == "CREATE":
-                if isinstance(fees_data, str):
-                    fee_ids = json.loads(fees_data)
-                else:
-                    fee_ids = fees_data
-                # 3. add transaction data to new fee assignments
-                for fee in fee_ids:
-                    penalty_amount = Decimal(str(fee.get("penalty", "0")))
-                    total_amount = Decimal(str(fee.get("total_amount", "0")))
-                    fee_assign = FeeAssignment.objects.filter(id=fee.get("assignment_id"), user = change.user, transaction__isnull=True).first()
-                    # print(f"fee_assign: {fee_assign}")
+                    fee_assign = FeeAssignment.objects.filter(id=fee_id.get("assignment_id")).first()
                     if fee_assign:
                         fee_assign.updated_date = timezone.now()
                         fee_assign.transaction = trx
@@ -6020,42 +5996,141 @@ def approve_payments(request, id):
                                     if edir.penalty_configuration
                                     else ""
                                 ),
-                                "base_amount": Decimal(str(fee.get("amount", "0"))),
-                                # "penalty_rate": (
-                                #     edir.penalty_configuration.penalty_rate
-                                #     if edir.penalty_configuration
-                                #     else None
-                                # ),
+                                "base_amount": Decimal(str(fee_id.get("amount", "0"))),
                                 "penalty_amount": penalty_amount,
-                                "days_late": fee.get("days_late",0),
-                                "penalty_days": fee.get("penalty_days",0),
-                                "increment_count": fee.get("increment_count",0),
-                            })
-                # 4. update bank amount
-                Bank.objects.filter(id=bank_id).update(
-                    amount=F("amount") + total_amount,
-                    updated_date=timezone.now()
+                                "days_late": fee_id.get("days_late", 0),
+                                "penalty_days": fee_id.get("penalty_days", 0),
+                                "increment_count": fee_id.get("increment_count", 0),
+                            }
+                        )
+
+                if prev_trx:
+                    prev_trx.payment_status = "REVERSED"
+                    prev_trx.updated_at = timezone.now()
+                    prev_trx.save()
+
+                if prev_trx and prev_trx.deposit and method == "TRANSFER":
+                    prev_deposit = prev_trx.deposit 
+                    prev_deposit.payment_status = "REVERSED"
+                    prev_deposit.updated_at = timezone.now()
+                    prev_deposit.save()
+                    
+                if bank:
+                    bank.amount = bank.amount - prev_trx.amount + int(total_amount) if prev_trx else bank.amount + int(total_amount)
+                    bank.updated_at = timezone.now()
+                    bank.save()
+
+                change.trx = trx
+
+            elif change.action == "CREATE":
+                # ==============================================================
+                # A. LOAN REPAYMENT APPROVAL LOGIC
+                # ==============================================================
+                if is_loan_repayment:
+                    loan_id = new.get("loan_id")
+                    loan = Loan.objects.filter(id=loan_id).first()
+
+                    if loan:
+                        # 1. Create FeeAssignment linking transaction to loan disbursement fee
+                        if loan.fee:
+                            FeeAssignment.objects.create(
+                                fee=loan.fee,
+                                user=loan.borrower,
+                                transaction=trx
+                            )
+
+                        # 2. Split payment into interest and principal using live financials
+                        financials = loan.get_live_financials(as_of=timezone.now())
+                        accrued_interest = financials.get('accrued_interest_to_date', Decimal('0.00'))
+
+                        if total_amount >= accrued_interest:
+                            interest_portion = accrued_interest
+                            principal_portion = total_amount - accrued_interest
+                        else:
+                            interest_portion = total_amount
+                            principal_portion = Decimal('0.00')
+
+                        # 3. Update loan balances
+                        loan.paid_interest += interest_portion
+                        loan.paid_principal += principal_portion
+                        loan.paid_amount += total_amount
+                        loan.last_interest_date = timezone.now()
+
+                        if loan.paid_principal >= loan.principal_amount:
+                            loan.status = 'COMPLETED'
+                        loan.save()
+
+                        # 4. Dynamically reduce accepted guarantors' liability
+                        accepted_guarantors = loan.guarantors.filter(status='ACCEPTED')
+                        if accepted_guarantors.exists():
+                            rem_p = max(Decimal('0.00'), loan.principal_amount - loan.paid_principal)
+                            new_reduced_share = round(rem_p / Decimal(accepted_guarantors.count()), 2)
+                            accepted_guarantors.update(guaranteed_amount=new_reduced_share)
+
+                # ==============================================================
+                # B. REGULAR EDIR FEE ASSIGNMENT LOGIC
+                # ==============================================================
+                else:
+                    for fee in fee_ids:
+                        penalty_amount = Decimal(str(fee.get("penalty", "0")))
+                        fee_assign = FeeAssignment.objects.filter(
+                            id=fee.get("assignment_id"), user=change.user, transaction__isnull=True
+                        ).first()
+
+                        if fee_assign:
+                            fee_assign.updated_date = timezone.now()
+                            fee_assign.transaction = trx
+                            fee_assign.save()
+
+                            FeePenalty.objects.update_or_create(
+                                fee_assignment=fee_assign,
+                                defaults={
+                                    "calculation_type": (
+                                        edir.penalty_configuration.calculation_type
+                                        if edir.penalty_configuration
+                                        else ""
+                                    ),
+                                    "base_amount": Decimal(str(fee.get("amount", "0"))),
+                                    "penalty_amount": penalty_amount,
+                                    "days_late": fee.get("days_late", 0),
+                                    "penalty_days": fee.get("penalty_days", 0),
+                                    "increment_count": fee.get("increment_count", 0),
+                                }
+                            )
+
+                # Update bank balance for CREATE action
+                if bank_id:
+                    Bank.objects.filter(id=bank_id).update(
+                        amount=F("amount") + int(total_amount),
+                        updated_date=timezone.now()
                     )
-                change.trx= trx
+
+                change.trx = trx
+
+        # Finalize change request
         change.status = "Approved"
         change.approved_at = timezone.now()
         change.checker = checker
         change.save()
+
+        # Notifications
+        payment_type_desc = "loan repayment" if is_loan_repayment else "payment"
         create_notification(
             user=change.maker,
-            title=f"Your payment {change.action} request Approved.".upper(),
-            message=f"Dear {change.maker.full_name}, Your payment of amount {total_amount} ETB {change.action.lower()} request was approved by {checker}. ",
-            reference_id = change.id,
+            title=f"Your {payment_type_desc} {change.action} request Approved.".upper(),
+            message=f"Dear {change.maker.full_name}, Your {payment_type_desc} of {total_amount:,.2f} ETB was approved by {checker.full_name}.",
+            reference_id=change.id,
             notification_type="Payment",
         )
         if change.maker.id != change.user.id:
             create_notification(
                 user=change.user,
-                title=f"Your payment {change.action} request Approved.".upper(),
-                message=f"Dear {change.user.full_name}, Your payment of amount {total_amount} ETB {change.action.lower()} request was approved by {checker}. ",
-                reference_id = change.id,
+                title=f"Your {payment_type_desc} {change.action} request Approved.".upper(),
+                message=f"Dear {change.user.full_name}, Your {payment_type_desc} of {total_amount:,.2f} ETB was approved by {checker.full_name}.",
+                reference_id=change.id,
                 notification_type="Payment",
             )
+
         audit_log(
             action=f"APPROVE_{change.action}_PAYMENT",
             request=request,
@@ -6063,10 +6138,12 @@ def approve_payments(request, id):
             request_data=request.data,
             extra_data={
                 "request_id": id,
-                "checker_user_id": checker.id
+                "checker_user_id": checker.id,
+                "is_loan_repayment": is_loan_repayment
             }
         )
         return Response({"transaction_id": "payment approved successfully"}, status=201)
+
     except TransactionChangeRequest.DoesNotExist:
         return Response({'error': 'transaction request not found'}, status=status.HTTP_404_NOT_FOUND)
     except FeeAssignment.DoesNotExist:
@@ -6078,10 +6155,11 @@ def approve_payments(request, id):
             status="FAILED",
             request_data=request.data,
             extra_data={
-                        "request_id": id,
-                        "user_id": request.user.id,
-                        "error": str(e),
-                        "traceback": traceback.format_exc()}
+                "request_id": id,
+                "user_id": request.user.id,
+                "error": str(e),
+                "traceback": traceback.format_exc()
+            }
         )
         return Response(
             {"error": "Internal server error"},

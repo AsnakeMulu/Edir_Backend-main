@@ -19,6 +19,15 @@ from django.db.models import Model
 import json
 from django.db import transaction
 
+PRIORITY_MAP = {
+    'PENDING': 0,
+    'PENDING_DISBURSEMENT': 0,
+    'ACCEPTED': 1,
+    'APPROVED': 2,
+    'REPLACEMENT_REQUESTED': 3,
+    'DECLINED': 4,
+    'REJECTED': 4,
+}
 
 def model_to_json(instance, exclude=None):
     data = model_to_dict(instance, exclude=exclude or [])
@@ -802,19 +811,33 @@ def loan_details(request, loan_id):
         new_value__loan_id=loan.id
     ).order_by('-created_at')
 
-    payments_data = [
-        {
+    # In loan/views.py -> inside loan_details:
+
+    payments_data = []
+    for pr in payment_requests:
+        payload = pr.new_value or {}
+        fees_list = payload.get('fees', [])
+        fee_amount = fees_list[0].get('amount') if (isinstance(fees_list, list) and len(fees_list) > 0 and isinstance(fees_list[0], dict)) else None
+
+        # ✅ Read total_amount first, then fees[0].amount, then amount, then trx.amount
+        amount_val = str(
+            payload.get('total_amount') or 
+            fee_amount or 
+            payload.get('amount') or 
+            (pr.trx.amount if pr.trx else 0)
+        )
+
+        payments_data.append({
             'id': pr.id,
-            'amount': str(pr.new_value.get('amount', 0)),
-            'bank_name': pr.new_value.get('bank_name', ''),
+            'amount': amount_val,                                         # ✅ Accurate payment amount
+            'total_amount': amount_val,
+            'bank_name': payload.get('bank_name', ''),
             'borrower_name': loan.borrower.full_name,
             'borrower_phone': loan.borrower.phone_number,
             'status': pr.status,
             'image': request.build_absolute_uri(pr.image.url) if pr.image else None,
             'created_at': pr.created_at.strftime('%Y-%m-%d %H:%M'),
-        }
-        for pr in payment_requests
-    ]
+        })
 
     return Response({
         'id': loan.id,
@@ -1093,7 +1116,7 @@ def submit_loan_payment(request, loan_id):
 
     if amount > loan.remaining_balance:
         return Response(
-            {'error': f'Amount cannot exceed remaining balance of {loan.remaining_balance} ETB.'},
+            {'error': f'Amount cannot exceed remaining balance of {loan.remaining_balance:,.2f} ETB.'},
             status=400
         )
 
@@ -1103,7 +1126,46 @@ def submit_loan_payment(request, loan_id):
     if not image_file:
         return Response({'error': 'Please attach proof of payment (screenshot / receipt).'}, status=400)
 
-    # Create Maker-Checker change request
+    # 1. Determine fee_id and assignment_id
+    fee_id = str(loan.fee.id) if loan.fee else str(loan.id)
+    
+    # Lookup existing FeeAssignment for this loan's fee if already created at disbursement
+    fa = None
+    if loan.fee:
+        fa = FeeAssignment.objects.filter(fee=loan.fee, user=loan.borrower).first()
+    assignment_id = str(fa.id) if fa else fee_id
+
+    # 2. Extract image file name
+    image_name = image_file.name if image_file else ""
+
+    # 3. Build structured new_value exactly as specified
+    new_value_data = {
+        "fees": [
+            {
+                "assignment_id": str(assignment_id),
+                "fee_id": str(fee_id),
+                "amount": float(amount),
+                "penalty": 0,
+                "penalty_days": 0,
+                "days_late": 0,
+                "increment_count": 0,
+                "total_amount": float(amount),
+            }
+        ],
+        "bank":  bank.id,
+        "bank_name": bank.bank_name,
+        "account_name": bank.account_name,
+        "account_number": bank.account_number,
+        "amount": float(amount),
+        "total_amount": str(amount),
+        "method": "TRANSFER",
+        "type": "LOAN_REPAYMENT",
+        "loan_id": loan.id,
+        "bank_id": str(bank.id),
+        "image_name": image_name,
+    }
+
+    # 4. Create TransactionChangeRequest
     change_request = TransactionChangeRequest.objects.create(
         edir=loan.edir,
         user=loan.borrower,
@@ -1111,15 +1173,7 @@ def submit_loan_payment(request, loan_id):
         action="CREATE",
         status="PENDING",
         image=image_file,
-        new_value={
-            "type": "LOAN_REPAYMENT",
-            "loan_id": loan.id,
-            "bank_id": bank.id,
-            "bank_name": bank.bank_name,
-            "account_name": bank.account_name,
-            "account_number": bank.account_number,
-            "amount": float(amount),
-        }
+        new_value=new_value_data
     )
 
     return Response({
@@ -1136,24 +1190,43 @@ def submit_loan_payment(request, loan_id):
 def approve_loan_payment(request, request_id):
     change_request = get_object_or_404(TransactionChangeRequest, id=request_id)
     if change_request.status != "PENDING":
-        return Response({'error': f'Request already {change_request.status}.'}, status=400)
+        return Response({'error': f'Request already {change_request.status}.'}, status=status.HTTP_400_BAD_REQUEST)
 
     payload = change_request.new_value or {}
-    loan = get_object_or_404(Loan, id=payload.get("loan_id"))
-    bank = get_object_or_404(Bank, id=payload.get("bank_id"))
-    payment_amount = Decimal(str(payload.get("amount", 0)))
+    if payload.get("type") != "LOAN_REPAYMENT":
+        return Response({'error': 'Not a loan repayment request.'}, status=status.HTTP_400_BAD_REQUEST)
 
+    # 1. Committee verification check
     checker_edir_user = EdirUser.objects.filter(
         user=request.user, edir=change_request.edir, is_committee=True, status='Active'
     ).first()
 
     if not checker_edir_user or checker_edir_user.id == change_request.maker_id:
-        return Response({'error': 'Unauthorized or Maker-Checker violation.'}, status=403)
+        return Response({'error': 'Unauthorized or Maker-Checker violation.'}, status=status.HTTP_403_FORBIDDEN)
+
+    # 2. Extract bank_id (handles new flat structure & fallback to dict/string)
+    bank_val = payload.get("bank")
+    if isinstance(bank_val, dict):
+        bank_id = bank_val.get("id")
+    else:
+        bank_id = payload.get("bank_id") or bank_val
+
+    # 3. Extract amount (from total_amount, fees[0].amount, or amount)
+    payment_amount = Decimal(str(
+        payload.get("total_amount") or 
+        (payload.get("fees", [{}])[0].get("amount") if payload.get("fees") else 0) or
+        payload.get("amount", 0)
+    ))
+
+    loan_id = payload.get("loan_id")
+    loan = get_object_or_404(Loan, id=loan_id)
+    bank = get_object_or_404(Bank, id=bank_id)
 
     financials = loan.get_live_financials(as_of=timezone.now())
     accrued_interest = financials['accrued_interest_to_date']
 
     with db_transaction.atomic():
+        # Settle interest first, then principal
         if payment_amount >= accrued_interest:
             interest_portion = accrued_interest
             principal_portion = payment_amount - accrued_interest
@@ -1161,7 +1234,7 @@ def approve_loan_payment(request, request_id):
             interest_portion = payment_amount
             principal_portion = Decimal('0.00')
 
-        # 1. Deposit
+        # 1. Create Deposit
         deposit = Deposit.objects.create(
             transaction_type="PAYMENT",
             payment_method="TRANSFER",
@@ -1172,11 +1245,11 @@ def approve_loan_payment(request, request_id):
             payment_status="Paid"
         )
 
-        # 2. Bank Balance
+        # 2. Update Bank Balance
         bank.amount += int(payment_amount)
         bank.save()
 
-        # 3. Transaction
+        # 3. Create Transaction
         trx = Transaction.objects.create(
             edir=loan.edir,
             transaction_type="PAYMENT",
@@ -1194,7 +1267,7 @@ def approve_loan_payment(request, request_id):
         change_request.approved_at = timezone.now()
         change_request.save()
 
-        # 5. Link FeeAssignment
+        # 5. Execute FeeAssignment
         if loan.fee:
             FeeAssignment.objects.create(
                 fee=loan.fee,
@@ -1202,48 +1275,29 @@ def approve_loan_payment(request, request_id):
                 transaction=trx
             )
 
-        # # 6. Update Loan Balances
-        # loan.paid_interest += interest_portion
-        # loan.paid_principal += principal_portion
-        # loan.last_interest_date = timezone.now()
-
-        # if loan.paid_principal >= loan.principal_amount:
-        #     loan.status = 'COMPLETED'
-        # loan.save()
-
-        # # 7. REDUCE GUARANTORS' STORED LIABILITY IN DATABASE!
-        # accepted_guarantors = loan.guarantors.filter(status='ACCEPTED')
-        # if accepted_guarantors.exists():
-        #     new_reduced_share = round(loan.remaining_balance / Decimal(accepted_guarantors.count()), 2)
-        #     accepted_guarantors.update(guaranteed_amount=new_reduced_share)
-
-        # In loan/views.py -> inside approve_loan_payment:
-
-        # 6. Update Loan Balances (Repaid amount is SUBTRACTED from debt)
+        # 6. Update Loan Balances
         loan.paid_interest += interest_portion
         loan.paid_principal += principal_portion
-        loan.paid_amount += payment_amount   # Sync total paid
+        loan.paid_amount += payment_amount
         loan.last_interest_date = timezone.now()
 
-        # If principal is fully paid, mark completed
         if loan.paid_principal >= loan.principal_amount:
             loan.status = 'COMPLETED'
         loan.save()
 
-        # 7. Dynamically Reduce Guarantor Liabilities
+        # 7. Dynamically reduce accepted guarantors' liability
         accepted_guarantors = loan.guarantors.filter(status='ACCEPTED')
         if accepted_guarantors.exists():
-            # As principal decreases, guarantor liability decreases
             new_reduced_share = round(
-                (loan.principal_amount - loan.paid_principal) / Decimal(accepted_guarantors.count()), 
+                max(Decimal('0.00'), loan.principal_amount - loan.paid_principal) / Decimal(accepted_guarantors.count()), 
                 2
             )
             accepted_guarantors.update(guaranteed_amount=new_reduced_share)
 
     return Response({
-        'message': f'Payment approved: {interest_portion} ETB to interest, {principal_portion} ETB to principal. Guarantor liabilities reduced to {new_reduced_share} ETB each.',
+        'message': f'Payment approved: {interest_portion:,.2f} ETB to interest, {principal_portion:,.2f} ETB to principal.',
         'financials': loan.get_live_financials()
-    }, status=200)
+    }, status=status.HTTP_200_OK)
 
 # ==========================================
 # 4. REJECT LOAN REPAYMENT (CHECKER)
@@ -1290,6 +1344,8 @@ def my_loan_requests(request, edir_id):
     )
 
     data = []
+    # In loan/views.py -> inside my_loan_requests:
+
     for l in loans:
         fin = l.get_live_financials()
 
@@ -1299,19 +1355,31 @@ def my_loan_requests(request, edir_id):
             new_value__loan_id=l.id
         ).order_by('-created_at')
 
-        payments_data = [
-            {
+        payments_data = []
+        for pr in payment_requests:
+            payload = pr.new_value or {}
+            fees_list = payload.get('fees', [])
+            fee_amount = fees_list[0].get('amount') if (isinstance(fees_list, list) and len(fees_list) > 0 and isinstance(fees_list[0], dict)) else None
+
+            # ✅ Read total_amount first, then fees[0].amount, then amount, then trx.amount
+            amount_val = str(
+                payload.get('total_amount') or 
+                fee_amount or 
+                payload.get('amount') or 
+                (pr.trx.amount if pr.trx else 0)
+            )
+
+            payments_data.append({
                 'id': pr.id,
-                'amount': str(pr.new_value.get('amount', 0)),
-                'bank_name': pr.new_value.get('bank_name', ''),
-                'borrower_name': l.borrower.full_name,       # <--- ADD THIS
-                'borrower_phone': l.borrower.phone_number, 
+                'amount': amount_val,                                         # ✅ Accurate payment amount
+                'total_amount': amount_val,
+                'bank_name': payload.get('bank_name', ''),
+                'borrower_name': l.borrower.full_name,
+                'borrower_phone': l.borrower.phone_number,
                 'status': pr.status,
-                'image': pr.image.url if pr.image else None,
+                'image': request.build_absolute_uri(pr.image.url) if pr.image else None,
                 'created_at': pr.created_at.strftime('%Y-%m-%d %H:%M'),
-            }
-            for pr in payment_requests
-        ]
+            })
 
         data.append({
             'id': l.id,
@@ -1357,10 +1425,16 @@ def my_loan_requests(request, edir_id):
 # ==========================================
 # 6. UPDATED MY_GUARANTEE_REQUESTS (INCLUDE PENDING PAYMENT APPROVALS)
 # ==========================================
+
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def my_guarantee_requests(request, edir_id):
-    current_edir_user = EdirUser.objects.filter(user=request.user, edir_id=edir_id, status='Active').first()
+    current_edir_user = EdirUser.objects.filter(
+        user=request.user, 
+        edir_id=edir_id, 
+        status='Active'
+    ).first()
+
     if not current_edir_user:
         return Response([], status=status.HTTP_200_OK)
 
@@ -1372,23 +1446,17 @@ def my_guarantee_requests(request, edir_id):
         loan__edir_id=edir_id
     ).exclude(loan__status='CANCELLED').select_related('loan__borrower')
 
-    # In loan/views.py -> inside my_guarantee_requests:
-
     for inv in guarantor_invites:
         loan = inv.loan
         total_guarantors_count = loan.guarantors.count() or 1
         accepted_guarantors_count = loan.guarantors.filter(status='ACCEPTED').count() or 1
-
-        # Base Principal Share (e.g. 15,000 / 2 = 7,500 ETB)
         principal_share = round(loan.principal_amount / Decimal(total_guarantors_count), 2)
 
         if loan.status == 'COMPLETED':
             live_liability = Decimal('0.00')
         elif loan.status in ['ACTIVE', 'APPROVED'] and loan.disbursed_at:
-            # Active & Disbursed: Live remaining balance (reducing balance)
             live_liability = round(loan.remaining_balance / Decimal(accepted_guarantors_count), 2)
         else:
-            # ✅ FIX: Before disbursement/committee approval, liability is STRICTLY the principal share (NO interest added!)
             live_liability = principal_share
 
         combined_requests.append({
@@ -1397,16 +1465,16 @@ def my_guarantee_requests(request, edir_id):
             'loan_id': loan.id,
             'borrower_name': loan.borrower.full_name,
             'borrower_phone': loan.borrower.phone_number,
+            'guaranteed_amount': str(principal_share),
             'principal_amount': str(loan.principal_amount),
             'principal_share': str(principal_share),
-            'current_liability': str(live_liability),      # ✅ Exactly 7,500 ETB (no future interest)
-            'guaranteed_amount': str(principal_share),
+            'current_liability': str(live_liability),
             'total_payable': str(loan.total_payable),
             'loan_status': loan.status,
             'status': inv.status,
             'created_at': loan.created_at.strftime('%Y-%m-%d %H:%M'),
         })
-        
+
     # 2. Committee Consensus & Disbursement Tasks
     if current_edir_user.is_committee:
         config = LoanConfig.objects.filter(edir_id=edir_id).first()
@@ -1425,8 +1493,6 @@ def my_guarantee_requests(request, edir_id):
         for task in committee_tasks:
             loan = task.loan
             is_disbursement_pending = (loan.status == 'PENDING_DISBURSEMENT')
-
-            # Calculate pure principal share per guarantor (e.g. 25,000 / 2 = 12,500 ETB)
             total_g_count = loan.guarantors.count() or 1
             pure_principal_share = round(loan.principal_amount / Decimal(total_g_count), 2)
 
@@ -1455,21 +1521,17 @@ def my_guarantee_requests(request, edir_id):
                         'id': g.guarantor.id,
                         'name': g.guarantor.full_name,
                         'phone': g.guarantor.phone_number,
-                        'guaranteed_amount': str(pure_principal_share),  # ✅ Sends 12,500 ETB
+                        'guaranteed_amount': str(pure_principal_share),
                         'status': g.status,
                     } for g in loan.guarantors.all()
                 ],
             })
 
-    # 3. Committee Payment Approvals (Maker-Checker Queue)
-    # In loan/views.py -> inside my_guarantee_requests:
-
-    # 3. Committee Verification Queue (Repayments & Disbursements)
-    if current_edir_user.is_committee:
+        # 3. Committee Verification Queue (Repayments & Disbursements)
         verification_requests = (
             TransactionChangeRequest.objects.filter(
                 edir_id=edir_id,
-                new_value__type__in=["LOAN_REPAYMENT", "LOAN_DISBURSEMENT"]  # ✅ Fetch BOTH types
+                new_value__type__in=["LOAN_REPAYMENT", "LOAN_DISBURSEMENT"]
             )
             .select_related('user', 'maker')
             .order_by('-created_at')
@@ -1485,6 +1547,23 @@ def my_guarantee_requests(request, edir_id):
             b_phone = borrower_user.phone_number if borrower_user else payload.get('borrower_phone', '')
             maker_name = pr.maker.full_name if pr.maker else 'Committee Member'
 
+            # ✅ Read flat bank structure (with fallback to dict if old records exist)
+            bank_obj = payload.get("bank")
+            if isinstance(bank_obj, dict):
+                b_name_bank = bank_obj.get("name", "")
+                acc_num = bank_obj.get("account_number", "")
+                acc_name = bank_obj.get("account_name", "")
+            else:
+                b_name_bank = payload.get("bank_name", "")
+                acc_num = payload.get("account_number", "")
+                acc_name = payload.get("account_name", "")
+
+            amount_val = str(
+                payload.get("total_amount") or 
+                (payload.get("fees", [{}])[0].get("amount") if payload.get("fees") else 0) or
+                payload.get("amount", 0)
+            )
+
             image_url = None
             if pr.image:
                 try:
@@ -1493,34 +1572,26 @@ def my_guarantee_requests(request, edir_id):
                     image_url = None
 
             combined_requests.append({
-                'request_type': 'TRANSACTION_VERIFICATION', # Unified verification queue
-                'type': req_type_code,                       # 'LOAN_DISBURSEMENT' or 'LOAN_REPAYMENT'
+                'request_type': 'TRANSACTION_VERIFICATION',
+                'type': req_type_code,
                 'payment_request_id': pr.id,
                 'loan_id': payload.get('loan_id'),
                 'borrower_name': b_name,
                 'borrower_phone': b_phone,
                 'maker_name': maker_name,
-                'amount': str(payload.get('amount', 0)),
-                'bank_name': payload.get('bank_name', ''),
-                'account_number': payload.get('account_number', ''),
+                'amount': amount_val,
+                'bank_name': b_name_bank,
+                'account_name': acc_name,
+                'account_number': acc_num,
                 'image': image_url,
                 'status': pr.status,
                 'comment': pr.comment,
                 'is_self_submission': is_self,
                 'created_at': pr.created_at.strftime('%Y-%m-%d %H:%M'),
             })
-        priority_map = {
-        'PENDING': 0,
-        'PENDING_DISBURSEMENT': 0,
-        'ACCEPTED': 1,
-        'APPROVED': 1,
-        'REPLACEMENT_REQUESTED': 2,
-        'DECLINED': 3,
-        'REJECTED': 3,
-    }
-    combined_requests.sort(key=lambda item: priority_map.get(item.get('status'), 99))
-    return Response(combined_requests, status=status.HTTP_200_OK)
 
+    combined_requests.sort(key=lambda item: PRIORITY_MAP.get(item.get('status'), 99))
+    return Response(combined_requests, status=status.HTTP_200_OK)
 
 # ==========================================
 # 2. CONFIRM & DISBURSE LOAN (EXECUTES Fee.objects.create)
@@ -1845,3 +1916,59 @@ def reject_disbursement(request, request_id):
     change_request.save()
 
     return Response({'message': 'Disbursement request rejected.'}, status=status.HTTP_200_OK)
+
+# In loan/views.py:
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def get_pending_loan_badge_count(request, edir_id):
+    current_edir_user = EdirUser.objects.filter(
+        user=request.user, 
+        edir_id=edir_id, 
+        status='Active'
+    ).first()
+
+    if not current_edir_user:
+        return Response({'count': 0}, status=status.HTTP_200_OK)
+
+    # 1. User's own pending loan applications
+    my_pending = Loan.objects.filter(
+        edir_id=edir_id,
+        borrower=current_edir_user,
+        status__in=['PENDING_GUARANTORS', 'GUARANTOR_REJECTED', 'PENDING_COMMITTEE', 'PENDING_DISBURSEMENT']
+    ).count()
+
+    # 2. Incoming peer guarantor requests awaiting this member's response
+    guarantor_pending = LoanGuarantor.objects.filter(
+        guarantor=current_edir_user,
+        loan__edir_id=edir_id,
+        status='PENDING'
+    ).exclude(loan__status__in=['CANCELLED', 'REJECTED', 'COMPLETED']).count()
+
+    total_count = my_pending + guarantor_pending
+
+    # 3. If Committee: Add pending loan votes, disbursements, and payment verifications
+    if current_edir_user.is_committee:
+        # A. Committee loan approvals pending vote
+        committee_votes_pending = LoanCommitteeApproval.objects.filter(
+            committee_member=current_edir_user,
+            loan__edir_id=edir_id,
+            status='PENDING'
+        ).exclude(loan__status__in=['CANCELLED', 'REJECTED', 'COMPLETED']).count()
+
+        # B. Loans waiting for disbursement (excluding own loan due to maker-checker)
+        disbursements_pending = Loan.objects.filter(
+            edir_id=edir_id,
+            status='PENDING_DISBURSEMENT'
+        ).exclude(borrower=current_edir_user).count()
+
+        # C. Payment & Disbursement verification requests (excluding own submissions)
+        payment_verifications_pending = TransactionChangeRequest.objects.filter(
+            edir_id=edir_id,
+            new_value__type__in=["LOAN_REPAYMENT", "LOAN_DISBURSEMENT"],
+            status="PENDING"
+        ).exclude(maker=current_edir_user).count()
+
+        total_count += (committee_votes_pending + disbursements_pending + payment_verifications_pending)
+
+    return Response({'count': total_count}, status=status.HTTP_200_OK)

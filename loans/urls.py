@@ -44,4 +44,6 @@ urlpatterns = [
     path('<int:loan_id>/request-disbursement/', views.submit_disbursement_request, name='submit-disbursement-request'),
 path('disbursement-request/<int:request_id>/approve/', views.approve_disbursement, name='approve-disbursement'),
 path('disbursement-request/<int:request_id>/reject/', views.reject_disbursement, name='reject-disbursement'),
+# In loan/urls.py:
+path('edir/<int:edir_id>/pending-badge-count/', views.get_pending_loan_badge_count, name='pending-loan-badge-count'),
 ]
